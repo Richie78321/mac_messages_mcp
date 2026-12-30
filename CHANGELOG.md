@@ -41,14 +41,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the lifetime of the server process.
 - MCP prompts: `triage_unread_messages`, `summarize_recent_messages`, and
   `draft_reply`.
+- `tool_list_conversations` now returns one entry per person or group, with
+  the contact name, who sent the last message, when, and a short preview. It
+  gained `offset`, `kind`, `last_from`, `include_automated`, `start_date` and
+  `end_date`. `last_from="them"` lists the conversations waiting on a reply
+  from the user, with the number of waiting messages and the user's own last
+  message; `last_from="me"` lists the ones the user is waiting on. Tapbacks
+  are not counted as messages and are noted separately. Short codes, sender
+  names, business chats and toll-free numbers are hidden by default and
+  counted. The first line reports the newest message in the database.
+- `tool_get_recent_messages` and `tool_fuzzy_search_messages` gained
+  `include_group_chats`, and a `find_unanswered_messages` prompt was added.
 
 ### Changed
+- Reading or searching by `contact` now returns the one-to-one conversation
+  with that person, selected through the chat rather than through
+  `message.handle_id`: both sides of the thread, across every phone number and
+  email the contact has and across iMessage, SMS and RCS. What the person
+  wrote in group chats is left out unless `include_group_chats` is set; if
+  they have no one-to-one thread, their group messages are returned with a
+  note.
+- Every message line now says which conversation it belongs to. A message the
+  user sent reads `You -> Name` in a one-to-one chat; group messages carry the
+  group prefix even when the group has no title (it is named after its
+  members). Results open with the chat ID of each conversation they contain.
+- An exact full-name match now wins over partial matches when a contact is
+  given by name, and a contact saved with several numbers or addresses counts
+  as one person. When a name is still ambiguous, the choices list each
+  person's addresses and the date of their last message.
+- A chat ID is accepted where a contact is, and a `chat_id` shared by an
+  iMessage and an SMS thread reads both.
 - Attachment paths are validated and resolved before any part of a message is
   sent, so a bad path cannot leave a partial send behind.
 - Messages.app automation exposes no API for sending tapbacks, message effects,
   or subjects; creating or editing a group chat; editing, unsending, deleting,
   or marking a message read; or saving drafts. The server refuses those requests
   rather than faking them.
+
+### Fixed
+- Replies the user sent could be missing when reading a conversation by
+  contact, because sent rows do not reliably carry the recipient's handle.
+- `tool_list_conversations` labelled every one-to-one chat `[business]`:
+  `chat.style` 45 is an ordinary direct chat. Business chats are now
+  recognised by their `urn:biz:` identifier.
+- `tests/test_integration.py` sent a real SMS to a placeholder number on every
+  run of the test suite. The send is now mocked, and `tests/conftest.py`
+  fails any test that reaches real AppleScript or the real Messages and
+  Contacts databases.
 
 ### Security
 - `tool_send_message` and `tool_schedule_message` now always require human approval through MCP elicitation and refuse `confirm=false`; clients without elicitation support are refused instead of sending.

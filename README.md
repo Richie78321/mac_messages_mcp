@@ -305,9 +305,9 @@ this.
 
 | Tool                               | Purpose                                                                                                             | Side effect                     |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
-| `tool_get_recent_messages`         | Read recent messages, filtered by contact, group chat ID, date range, or unread state; page with `limit`/`offset`    | Read-only                       |
+| `tool_get_recent_messages`         | Read recent messages by contact (the whole one-to-one thread, both sides), chat ID, date range, or unread state; page with `limit`/`offset` | Read-only                       |
 | `tool_fuzzy_search_messages`       | Search message bodies by approximate text match, scoped to a contact or chat; defaults to 30 days, or `hours=0`     | Read-only                       |
-| `tool_list_conversations`          | List every conversation with kind, message count, unread count, and last activity                                   | Read-only                       |
+| `tool_list_conversations`          | List conversations, one per person or group: who wrote last and what, unread counts, and who is waiting on a reply  | Read-only                       |
 | `tool_wait_for_new_messages`       | Block until a message newer than a ROWID cursor arrives, or the timeout expires                                     | Read-only                       |
 | `tool_find_contact`                | Fuzzy-match a name in Contacts and return phone numbers                                                             | Read-only                       |
 | `tool_get_chats`                   | List named group chats and their identifiers                                                                        | Read-only                       |
@@ -326,8 +326,9 @@ this.
 
 <!-- markdownlint-enable MD013 -->
 
-Three MCP prompts ship with the server: `triage_unread_messages`,
-`summarize_recent_messages`, and `draft_reply`. They are starting points that
+Four MCP prompts ship with the server: `triage_unread_messages`,
+`find_unanswered_messages`, `summarize_recent_messages`, and `draft_reply`.
+They are starting points that
 tell the agent which read tools to call, and they never send anything.
 
 The server also exposes two MCP resources:

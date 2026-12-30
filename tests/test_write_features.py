@@ -473,10 +473,24 @@ def test_list_conversations_tool_delegates():
         "mac_messages_mcp.server.list_conversations",
         return_value="CONVERSATIONS",
     ) as delegate:
-        result = tool_list_conversations(limit=5, unread_only=True)
+        result = tool_list_conversations(
+            limit=5,
+            unread_only=True,
+            last_from="them",
+            kind="direct",
+        )
 
     assert "CONVERSATIONS" in result
-    delegate.assert_called_once_with(limit=5, unread_only=True)
+    delegate.assert_called_once_with(
+        limit=5,
+        unread_only=True,
+        offset=0,
+        kind="direct",
+        last_from="them",
+        include_automated=False,
+        start_date=None,
+        end_date=None,
+    )
 
 
 def test_wait_tool_delegates():

@@ -730,7 +730,12 @@ def test_get_recent_messages_filters_by_chat_id(mock_query, *_):
 
     result = get_recent_messages(hours=24, chat_id="chat123")
 
-    sql, params = mock_query.call_args[0]
+    # The read is the query with paging; later queries look up chat labels.
+    sql, params = next(
+        call[0]
+        for call in mock_query.call_args_list
+        if "LIMIT ? OFFSET ?" in call[0][0]
+    )
     assert "chat_message_join" in sql
     assert 7 in params
     assert "[Family]" in result

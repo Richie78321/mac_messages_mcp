@@ -13,7 +13,6 @@ from mac_messages_mcp.messages import (
     _to_apple_ns,
     fuzzy_search_messages,
     get_recent_messages,
-    list_conversations,
     wait_for_new_messages,
 )
 
@@ -309,60 +308,8 @@ def test_fuzzy_search_truncation_notice():
 # ---------------------------------------------------------------------------
 
 
-def test_list_conversations_labels_kinds_and_unread_counts():
-    rows = [
-        {
-            "chat_row_id": 1,
-            "chat_identifier": "iMessage;-;+15550000001",
-            "display_name": None,
-            "style": 45,
-            "message_count": 3,
-            "unread_count": 2,
-            "last_message_date": _APPLE_NOW,
-        },
-        {
-            "chat_row_id": 2,
-            "chat_identifier": "chat999",
-            "display_name": "Family",
-            "style": 43,
-            "message_count": 1,
-            "unread_count": 0,
-            "last_message_date": None,
-        },
-    ]
-    with patch("mac_messages_mcp.messages.query_messages_db", return_value=rows):
-        result = list_conversations()
-    assert "[business]" in result
-    assert "[group]" in result
-    assert "2 unread" in result
-    assert "no messages" in result
-
-
-def test_list_conversations_unread_only_filters_and_can_be_empty():
-    rows = [
-        {
-            "chat_row_id": 1,
-            "chat_identifier": "a",
-            "display_name": "A",
-            "style": None,
-            "message_count": 1,
-            "unread_count": 0,
-            "last_message_date": _APPLE_NOW,
-        },
-    ]
-    with patch("mac_messages_mcp.messages.query_messages_db", return_value=rows):
-        assert "unread" in list_conversations(unread_only=True)
-        assert "[direct]" in list_conversations()
-
-
-def test_list_conversations_validates_limit_and_surfaces_db_errors():
-    assert "limit must be positive" in list_conversations(limit=0)
-    assert "at most 1000" in list_conversations(limit=5000)
-    with patch(
-        "mac_messages_mcp.messages.query_messages_db",
-        return_value=[{"error": "disk error"}],
-    ):
-        assert "Error accessing chats: disk error" in list_conversations()
+# Covered in tests/test_conversations.py, which runs the listing against a
+# synthetic chat.db rather than mocked rows.
 
 
 # ---------------------------------------------------------------------------

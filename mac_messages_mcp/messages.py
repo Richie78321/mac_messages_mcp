@@ -14,6 +14,7 @@ import tempfile
 import time
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -665,9 +666,13 @@ def query_addressbook_db(query: str, params: tuple = ()) -> list[dict[str, Any]]
 
     # Try each database path until one works
     all_results: list[dict[str, Any]] = []
-    for db_path in db_paths:
+    for source_index, db_path in enumerate(db_paths):
         results = _query_one_addressbook_db(db_path, query, params)
         if results is not None:
+            # Record ids (Z_PK) are only unique inside one AddressBook copy, so
+            # remember which copy a row came from.
+            for row in results:
+                row.setdefault("_source", source_index)
             all_results.extend(results)
 
     if not all_results:
@@ -704,6 +709,7 @@ def _load_addressbook_contacts() -> dict[str, str]:
     # Contact names, nicknames, and phone numbers
     phone_query = """
     SELECT
+        ZABCDRECORD.Z_PK as record_id,
         ZABCDRECORD.ZFIRSTNAME as first_name,
         ZABCDRECORD.ZLASTNAME as last_name,
         ZABCDRECORD.ZNICKNAME as nickname,
@@ -722,6 +728,7 @@ def _load_addressbook_contacts() -> dict[str, str]:
     # Query for email-based contacts (used by iMessage when handle is an email)
     email_query = """
     SELECT
+        ZABCDRECORD.Z_PK as record_id,
         ZABCDRECORD.ZFIRSTNAME as first_name,
         ZABCDRECORD.ZLASTNAME as last_name,
         ZABCDRECORD.ZNICKNAME as nickname,
@@ -765,6 +772,9 @@ def process_contacts(contacts: list[dict[str, Any]]) -> dict[str, str]:
     contacts_map: dict[str, str] = {}
     # Stores first_name, last_name, nickname for fuzzy matching
     phone_to_details: dict[str, dict[str, str]] = {}
+    # (record ref, key) pairs in address book order, for the person index
+    record_keys: list[tuple[str, str]] = []
+    record_names: dict[str, str] = {}
 
     for contact in contacts:
         try:
@@ -778,12 +788,78 @@ def process_contacts(contacts: list[dict[str, Any]]) -> dict[str, str]:
         key, full_name, details = record
         contacts_map[key] = full_name
         phone_to_details[key] = details
+        record_ref = details.get("record")
+        if record_ref:
+            record_keys.append((record_ref, key))
+            record_names[record_ref] = clean_name(full_name).lower()
 
     # Publish the detailed phone map for fuzzy matching
-    global _PHONE_TO_DETAILS_MAP
+    global _PHONE_TO_DETAILS_MAP, _KEY_TO_PERSON, _PERSON_KEYS
     _PHONE_TO_DETAILS_MAP = phone_to_details
+    _KEY_TO_PERSON, _PERSON_KEYS = _build_person_index(
+        record_keys,
+        record_names,
+        phone_to_details,
+    )
 
     return contacts_map
+
+
+def _build_person_index(
+    record_keys: list[tuple[str, str]],
+    record_names: dict[str, str],
+    key_details: dict[str, dict[str, str]],
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Group contact keys (phones and emails) by the person they belong to.
+
+    One address book record is one person, so its phone numbers and email
+    addresses belong together. The same person is often saved twice, once per
+    account (iCloud, Google, ...); two records are treated as one person only
+    when they carry the same name *and* share an address. A shared address
+    alone is not enough (a household landline listed on two relatives), and
+    neither is a shared name alone (two different people called John Smith).
+
+    Returns ``(key -> person id, person id -> keys in address book order)``.
+    Every key belongs to exactly one person: the record that names it in the
+    contacts map.
+    """
+    parent: dict[str, str] = {}
+
+    def find(ref: str) -> str:
+        parent.setdefault(ref, ref)
+        while parent[ref] != ref:
+            parent[ref] = parent[parent[ref]]
+            ref = parent[ref]
+        return ref
+
+    records_by_key: dict[str, list[str]] = {}
+    for record_ref, key in record_keys:
+        find(record_ref)
+        holders = records_by_key.setdefault(key, [])
+        if record_ref not in holders:
+            holders.append(record_ref)
+
+    for holders in records_by_key.values():
+        first_by_name: dict[str, str] = {}
+        for record_ref in holders:
+            name = record_names.get(record_ref, "")
+            if name in first_by_name:
+                parent[find(record_ref)] = find(first_by_name[name])
+            else:
+                first_by_name[name] = record_ref
+
+    key_to_person: dict[str, str] = {}
+    person_keys: dict[str, list[str]] = {}
+    for _record_ref, key in record_keys:
+        if key in key_to_person:
+            continue
+        owner = key_details.get(key, {}).get("record")
+        if not owner:
+            continue
+        person = find(owner)
+        key_to_person[key] = person
+        person_keys.setdefault(person, []).append(key)
+    return key_to_person, person_keys
 
 
 def _parse_contact_row(
@@ -811,6 +887,11 @@ def _parse_contact_row(
         "nickname": nickname.strip(),
         "full_name": full_name,
     }
+    record_id = contact.get("record_id")
+    if record_id is not None:
+        # Identifies the address book record, so one person's phone numbers
+        # and email addresses can be read as a single conversation.
+        details["record"] = f"{contact.get('_source', 0)}:{record_id}"
 
     # Handle email-based contacts (iMessage handles can be email addresses)
     if email and not phone:
@@ -837,6 +918,12 @@ def _parse_contact_row(
 
 # phone -> {first_name, last_name, nickname, full_name}
 _PHONE_TO_DETAILS_MAP: dict[str, dict[str, str]] = {}
+
+# Person index built alongside the contacts map: contact key -> person id, and
+# person id -> that person's contact keys. Keys with no address book record
+# (test fixtures, USE_TEST_DATA) are absent and stand for themselves.
+_KEY_TO_PERSON: dict[str, str] = {}
+_PERSON_KEYS: dict[str, list[str]] = {}
 
 
 def get_cached_contacts() -> dict[str, str]:
@@ -897,6 +984,7 @@ def find_contact_by_name(name: str) -> list[dict[str, Any]]:
                 "phone": display_phone,
                 "score": score,
                 "matched_on": matched_name,  # What actually matched (name or nickname)
+                "key": phone,  # contacts-map key, for grouping by person
             }
 
     # Convert to sorted list
@@ -921,6 +1009,204 @@ def set_recent_contact_matches(matches: list[dict[str, Any]]) -> None:
 def get_recent_contact_matches() -> list[dict[str, Any]]:
     """Return the last disambiguation list shown to the user."""
     return _recent_contact_matches
+
+
+def _display_address(key: str) -> str:
+    """Render a contacts-map key the way a handle is written for Messages."""
+    if is_email_handle(key):
+        return key
+    return _format_phone_for_messages(key) or key
+
+
+def _contact_keys_for_handle(handle: str) -> list[str]:
+    """Contacts-map keys a raw handle id may be stored under."""
+    if is_email_handle(handle):
+        return [handle.strip().lower()]
+    return lookup_keys(handle)
+
+
+def _person_for_handle(handle: str) -> tuple[str, str | None]:
+    """Return ``(person id, contact name)`` for a raw handle id.
+
+    Handles that belong to the same saved contact share a person id, so their
+    separate chats (phone and email, iMessage and SMS) can be read as one
+    conversation. A handle with no saved contact is its own person and has no
+    name.
+    """
+    contacts = get_cached_contacts()
+    for key in _contact_keys_for_handle(handle):
+        if key in contacts:
+            return _KEY_TO_PERSON.get(key) or f"key:{key}", contacts[key]
+    canonical = canonical_handle(handle) or handle.strip().lower()
+    return f"handle:{canonical}", None
+
+
+def _name_for_handle(handle: str) -> str:
+    """Contact name for a raw handle id, or the handle itself when unsaved."""
+    return _person_for_handle(handle)[1] or handle
+
+
+def _addresses_for_address(address: str) -> tuple[list[str], str | None]:
+    """Widen one phone number or email to every address of the same contact.
+
+    Returns ``(addresses, contact name)``; the given address always comes
+    first, and an address with no saved contact is returned alone.
+    """
+    contacts = get_cached_contacts()
+    for key in _contact_keys_for_handle(address):
+        if key not in contacts:
+            continue
+        person = _KEY_TO_PERSON.get(key)
+        others = [k for k in _PERSON_KEYS.get(person or "", []) if k != key]
+        return [address, *(_display_address(k) for k in others)], contacts[key]
+    return [address], None
+
+
+def find_people_by_name(name: str) -> list[dict[str, Any]]:
+    """Find contacts by name, one entry per person rather than per address.
+
+    ``find_contact_by_name`` returns one match for every phone number and
+    email, so a person saved with two numbers looks like two contacts. Reading
+    a conversation is about the person, so this groups those matches and
+    attaches every address the person has under ``handles``. ``phone`` stays
+    the best-matching address for callers that need a single one.
+    """
+    return _group_matches_by_person(find_contact_by_name(name))
+
+
+def _group_matches_by_person(matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse per-address contact matches into one entry per person."""
+    people: dict[str, dict[str, Any]] = {}
+    for match in matches:
+        key = str(match.get("key") or match.get("phone") or "")
+        person = _KEY_TO_PERSON.get(key) or f"key:{key}"
+        entry = people.get(person)
+        if entry is None:
+            entry = {**match, "person": person, "handles": [], "keys": []}
+            people[person] = entry
+        if key not in entry["keys"]:
+            entry["keys"].append(key)
+            entry["handles"].append(str(match.get("phone") or key))
+    for person, entry in people.items():
+        for key in _PERSON_KEYS.get(person, []):
+            if key not in entry["keys"]:
+                entry["keys"].append(key)
+                entry["handles"].append(_display_address(key))
+    return sorted(people.values(), key=operator.itemgetter("score"), reverse=True)
+
+
+def _handle_rowids_for_addresses(addresses: Sequence[str]) -> list[int]:
+    """Return every ``handle`` row for these phone numbers and emails."""
+    rowids: list[int] = []
+    for address in addresses:
+        found: list[int] = []
+        if is_email_handle(address):
+            # Fold the case on both sides: handle.id compares case-sensitively,
+            # and the canonical form is lowercased.
+            rows = query_messages_db(
+                "SELECT ROWID FROM handle WHERE id = ? COLLATE NOCASE",
+                (canonical_handle(address) or address.strip(),),
+            )
+            if rows and "error" not in rows[0]:
+                found = [row["ROWID"] for row in rows if "ROWID" in row]
+        else:
+            # Returns all handles for multi-protocol (iMessage, SMS, RCS)
+            found = find_handles_by_phone(address) or []
+        for rowid in found:
+            if rowid not in rowids:
+                rowids.append(rowid)
+    return rowids
+
+
+def _int_or_none(value: Any) -> int | None:
+    """Coerce a database value to int, or None when it is not a number."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _direct_chat_rowids(handle_rowids: Sequence[int]) -> list[int]:
+    """Return the one-to-one chats (never group chats) these handles belong to.
+
+    A person usually has several: one per address and one per service. Reading
+    through the chats rather than through ``message.handle_id`` is what keeps
+    the user's own replies in the result, because a sent row does not reliably
+    carry the recipient's handle.
+    """
+    if not handle_rowids:
+        return []
+    placeholders = ", ".join("?" for _ in handle_rowids)
+    rows = query_messages_db(
+        f"""
+        SELECT DISTINCT c.ROWID AS chat_row_id
+        FROM chat c
+        WHERE IFNULL(c.style, 45) != 43
+          AND (
+            c.ROWID IN (
+                SELECT chat_id FROM chat_handle_join
+                WHERE handle_id IN ({placeholders})
+            )
+            OR c.chat_identifier IN (
+                SELECT id FROM handle WHERE ROWID IN ({placeholders})
+            )
+          )
+        ORDER BY c.ROWID
+        """,
+        (*handle_rowids, *handle_rowids),
+    )
+    if not rows or "error" in rows[0]:
+        return []
+    found = [_int_or_none(row.get("chat_row_id")) for row in rows]
+    return [rowid for rowid in found if rowid is not None]
+
+
+def _sibling_chat_rowids(chat: dict[str, Any]) -> list[int]:
+    """Return a chat's row id plus any other chat rows with its identifier.
+
+    Messages keeps one chat row per service, so a thread that moved between
+    iMessage and SMS is split across rows that share ``chat_identifier``.
+    """
+    rowids = [chat["ROWID"]]
+    identifier = chat.get("chat_identifier")
+    if not identifier:
+        return rowids
+    rows = query_messages_db(
+        "SELECT ROWID AS chat_row_id FROM chat WHERE chat_identifier = ? "
+        "ORDER BY ROWID",
+        (identifier,),
+    )
+    if rows and "error" not in rows[0]:
+        for row in rows:
+            rowid = _int_or_none(row.get("chat_row_id"))
+            if rowid is not None and rowid not in rowids:
+                rowids.append(rowid)
+    return rowids
+
+
+def _last_message_date_in_chats(chat_rowids: Sequence[int]) -> str | None:
+    """Local date of the newest message in these chats, or None."""
+    if not chat_rowids:
+        return None
+    placeholders = ", ".join("?" for _ in chat_rowids)
+    rows = query_messages_db(
+        f"""
+        SELECT MAX(m.date) AS last_date
+        FROM chat_message_join cmj
+        JOIN message m ON m.ROWID = cmj.message_id
+        WHERE cmj.chat_id IN ({placeholders})
+        """,
+        tuple(chat_rowids),
+    )
+    if not rows or "error" in rows[0]:
+        return None
+    last = _int_or_none(rows[0].get("last_date"))
+    if not last:
+        return None
+    try:
+        return _from_apple_ns(last).astimezone().strftime("%Y-%m-%d")
+    except (ValueError, OverflowError):
+        return None
 
 
 def send_message(
@@ -1633,122 +1919,371 @@ def _check_selection_index(index: int) -> str | None:
     return None
 
 
-def _resolve_message_scope(
-    contact: str | None,
-    chat_id: str | None,
-) -> tuple[list[int] | None, int | None, str | None, bool, str | None]:
-    """Resolve an optional contact/chat filter into message-table scope.
+def _chat_context_for_message_ids(
+    message_ids: Sequence[int],
+) -> dict[int, dict[str, Any]]:
+    """Map message ROWIDs to the chat each one belongs to.
 
-    Returns ``(handle_ids, chat_row_id, chat_display_name, chat_is_group,
-    error)``. ``error`` is a user-facing message when the filter cannot be
-    resolved; otherwise at most one of the first two entries is populated.
-    Shared by the recent-message read and the fuzzy search so both accept the
-    same filters, including the ``contact:N`` selector.
+    This is what lets a read say who a sent message went to: the ``message``
+    row alone does not carry its conversation.
     """
-    if contact and chat_id:
+    contexts: dict[int, dict[str, Any]] = {}
+    ids = list(message_ids)
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        placeholders = ", ".join("?" for _ in chunk)
+        rows = query_messages_db(
+            f"""
+            SELECT
+                cmj.message_id AS message_id,
+                c.ROWID AS chat_row_id,
+                c.chat_identifier AS chat_identifier,
+                c.display_name AS chat_display_name,
+                c.style AS chat_style
+            FROM chat_message_join cmj
+            JOIN chat c ON c.ROWID = cmj.chat_id
+            WHERE cmj.message_id IN ({placeholders})
+            """,
+            tuple(chunk),
+        )
+        if not rows or "error" in rows[0]:
+            continue
+        for row in rows:
+            message_id = _int_or_none(row.get("message_id"))
+            if message_id is None or _int_or_none(row.get("chat_row_id")) is None:
+                continue
+            contexts.setdefault(message_id, row)
+    return contexts
+
+
+def _group_participants(chat_rowids: Sequence[int]) -> dict[int, list[str]]:
+    """Map group chat row ids to their participants' handle ids."""
+    participants: dict[int, list[str]] = {}
+    if not chat_rowids:
+        return participants
+    placeholders = ", ".join("?" for _ in chat_rowids)
+    rows = query_messages_db(
+        f"""
+        SELECT chj.chat_id AS chat_row_id, h.id AS handle
+        FROM chat_handle_join chj
+        JOIN handle h ON h.ROWID = chj.handle_id
+        WHERE chj.chat_id IN ({placeholders})
+        ORDER BY chj.chat_id, h.ROWID
+        """,
+        tuple(chat_rowids),
+    )
+    if not rows or "error" in rows[0]:
+        return participants
+    for row in rows:
+        chat_row_id = _int_or_none(row.get("chat_row_id"))
+        handle = row.get("handle")
+        if chat_row_id is None or not handle:
+            continue
+        participants.setdefault(chat_row_id, []).append(str(handle))
+    return participants
+
+
+_GROUP_LABEL_MAX_NAMES = 4
+
+
+def _unnamed_group_label(handles: Sequence[str]) -> str:
+    """Name a group chat that has no title after the people in it."""
+    names: list[str] = []
+    for handle in handles:
+        name = _name_for_handle(handle)
+        if name not in names:
+            names.append(name)
+    if not names:
+        return "Group chat"
+    shown = ", ".join(names[:_GROUP_LABEL_MAX_NAMES])
+    extra = len(names) - _GROUP_LABEL_MAX_NAMES
+    return f"Group: {shown}" + (f" +{extra}" if extra > 0 else "")
+
+
+def _chat_labels(contexts: dict[int, dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Describe each chat that appears in ``contexts``.
+
+    Returns chat row id -> ``{"name", "is_group", "identifier"}``. A group is
+    named by its title, or by its participants when it has none; a one-to-one
+    chat is named after the other person.
+    """
+    chats: dict[int, dict[str, Any]] = {}
+    for context in contexts.values():
+        chat_row_id = _int_or_none(context.get("chat_row_id"))
+        if chat_row_id is not None:
+            chats.setdefault(chat_row_id, context)
+
+    unnamed_groups = [
+        chat_row_id
+        for chat_row_id, chat in chats.items()
+        if chat.get("chat_style") == 43 and not chat.get("chat_display_name")
+    ]
+    participants = _group_participants(unnamed_groups)
+
+    labels: dict[int, dict[str, Any]] = {}
+    for chat_row_id, chat in chats.items():
+        identifier = str(chat.get("chat_identifier") or "")
+        display_name = chat.get("chat_display_name")
+        is_group = chat.get("chat_style") == 43
+        if is_group:
+            name = display_name or _unnamed_group_label(
+                participants.get(chat_row_id, []),
+            )
+        else:
+            name = _name_for_handle(identifier) if identifier else ""
+            if not name or name == identifier:
+                # Business chats carry their name on the chat, not in Contacts.
+                name = display_name or identifier or "unknown"
+        labels[chat_row_id] = {
+            "name": neutralize_untrusted_text(str(name)),
+            "is_group": is_group,
+            "identifier": neutralize_untrusted_text(identifier),
+        }
+    return labels
+
+
+def _chat_legend(labels: Sequence[dict[str, Any]]) -> list[str]:
+    """List each conversation in a result once, with the chat ID to reach it."""
+    entries: list[str] = []
+    for label in labels:
+        shown = f"[{label['name']}]" if label["is_group"] else label["name"]
+        entry = f"- {shown}: chat ID {label['identifier']}"
+        if entry not in entries:
+            entries.append(entry)
+    if not entries:
+        return []
+    return ["Conversations in this result:", *entries]
+
+
+@dataclass
+class _MessageScope:
+    """Which messages a contact/chat filter selects.
+
+    ``chat_row_ids`` selects whole chats through ``chat_message_join``;
+    ``handle_ids`` selects rows a handle sent, wherever they were sent. With
+    neither set there is no filter. ``error`` is a user-facing message when the
+    filter could not be resolved.
+    """
+
+    chat_row_ids: list[int] | None = None
+    handle_ids: list[int] | None = None
+    chat_display_name: str | None = None
+    chat_is_group: bool = False
+    note: str | None = None
+    error: str | None = None
+
+    def where(self) -> tuple[str | None, list[Any]]:
+        """Return the SQL condition on ``message m`` and its parameters."""
+        parts: list[str] = []
+        params: list[Any] = []
+        if self.chat_row_ids:
+            placeholders = ", ".join("?" for _ in self.chat_row_ids)
+            parts.append(
+                "m.ROWID IN (SELECT message_id FROM chat_message_join "
+                f"WHERE chat_id IN ({placeholders}))",
+            )
+            params.extend(self.chat_row_ids)
+        if self.handle_ids:
+            placeholders = ", ".join("?" for _ in self.handle_ids)
+            parts.append(f"m.handle_id IN ({placeholders})")
+            params.extend(self.handle_ids)
+        if not parts:
+            return None, []
+        if len(parts) == 1:
+            return parts[0], params
+        return "(" + " OR ".join(parts) + ")", params
+
+
+# "chat123456789", optionally written as a guid such as "iMessage;+;chat123".
+_CHAT_ID_RE = re.compile(r"^(?:[A-Za-z]+;[-+];)?chat\d+$")
+# The service prefix of a one-to-one chat guid, e.g. "SMS;-;+15551234567".
+_GUID_PREFIX_RE = re.compile(r"^[A-Za-z]+;[-+];")
+
+
+def _scope_error(message: str) -> _MessageScope:
+    return _MessageScope(error=message)
+
+
+def _select_recent_contact(selector: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve a ``contact:N`` selector against the last match list shown."""
+    contact_parts = selector.split(":", 1)
+    if len(contact_parts) < 2 or not contact_parts[1].strip():
+        return None, (
+            "Error: Invalid contact selection format. Use 'contact:N' "
+            "where N is a positive number."
+        )
+
+    # Get the selected index (1-based)
+    try:
+        index = int(contact_parts[1].strip()) - 1
+    except ValueError:
+        return None, (
+            "Error: Contact selection must be a number. Use 'contact:N' "
+            "where N is a positive number."
+        )
+
+    selection_error = _check_selection_index(index)
+    if selection_error is not None:
+        return None, selection_error
+
+    recent_matches = get_recent_contact_matches()
+    if not recent_matches:
+        return None, (
+            "No recent contact matches available. Please search for a " "contact first."
+        )
+
+    if index >= len(recent_matches):
+        return None, (
+            "Invalid selection. Please choose a number between 1 and "
+            f"{len(recent_matches)}."
+        )
+    return recent_matches[index], None
+
+
+def _describe_people_choices(people: list[dict[str, Any]]) -> str:
+    """Number ambiguous people with their addresses and last message date."""
+    lines: list[str] = []
+    for i, person in enumerate(people[:10]):
+        handles = [str(h) for h in person.get("handles") or [person["phone"]]]
+        last = _last_message_date_in_chats(
+            _direct_chat_rowids(_handle_rowids_for_addresses(handles)),
+        )
+        activity = f"last message {last}" if last else "no one-to-one messages"
+        lines.append(
+            f"{i + 1}. {person['name']} ({', '.join(handles)}) - {activity}",
+        )
+    return "\n".join(lines)
+
+
+def _resolve_name_scope(
+    name: str,
+) -> tuple[list[str] | None, str | None, _MessageScope | None]:
+    """Resolve a contact name to ``(addresses, label, finished scope)``.
+
+    Exactly one of ``addresses`` and the finished scope is set: a name either
+    identifies a person (whose addresses still need looking up) or it settles
+    the scope outright, as a chat matched by display name or as an error.
+    """
+    matches = find_contact_by_name(name)
+
+    # An exact chat display-name match outranks weak AddressBook noise:
+    # genuine name hits score 0.80+ (exact token 0.95, prefix 0.80+),
+    # so AddressBook hits all near the 0.60 floor alongside an exact
+    # chat match (e.g. "Poke" vs two unrelated humans) mean the chat.
+    chat_match = None
+    if not matches or _all_weak_matches(matches):
+        chat_match = _find_chat_by_display_name(name)
+
+    if chat_match is not None and not isinstance(chat_match, list):
         return (
             None,
             None,
-            None,
-            False,
-            "Error: Provide either contact or chat_id, not both.",
+            _MessageScope(
+                chat_row_ids=_sibling_chat_rowids(chat_match),
+                chat_display_name=chat_match.get("display_name") or name,
+                chat_is_group=chat_match.get("style") == 43,
+            ),
         )
+    if chat_match is not None and not matches:
+        chat_list = "\n".join(
+            [
+                f"{i + 1}. {c['display_name']} (chat ID: {c['chat_identifier']})"
+                for i, c in enumerate(chat_match)
+            ],
+        )
+        return (
+            None,
+            None,
+            _scope_error(
+                f"Multiple chats found matching '{name}'. Please specify "
+                f"which one using 'chat_id' from tool_get_chats:\n{chat_list}",
+            ),
+        )
+    if not matches:
+        return None, None, _scope_error(f"No contacts found matching '{name}'.")
 
-    handle_ids: list[int] | None = None
-    chat_row_id: int | None = None
-    chat_display_name: str | None = None
-    chat_is_group = False
+    # One entry per person: someone saved with two numbers is one contact.
+    people = _group_matches_by_person(matches)
+    # An exact full-name (or nickname) match wins over partial matches, so
+    # "John Smith" is not held up by "John Smithson".
+    exact = [person for person in people if person.get("score", 0) >= 1.0]
+    if exact:
+        people = exact
+    if len(people) == 1:
+        handles = [str(h) for h in people[0].get("handles") or [people[0]["phone"]]]
+        return handles, str(people[0]["name"]), None
+
+    # Store the matches for later selection (shared contact:N store)
+    set_recent_contact_matches(people)
+    return (
+        None,
+        None,
+        _scope_error(
+            f"Multiple contacts found matching '{name}'. Please "
+            "specify which one using 'contact:N' where N is the "
+            f"number:\n{_describe_people_choices(people)}",
+        ),
+    )
+
+
+def _resolve_message_scope(
+    contact: str | None,
+    chat_id: str | None,
+    *,
+    include_group_chats: bool = False,
+) -> _MessageScope:
+    """Resolve an optional contact/chat filter into message-table scope.
+
+    A contact means the one-to-one conversation with that person: every chat
+    row for any of their addresses, on any service, so both sides of the
+    thread are returned. With ``include_group_chats`` the person's messages in
+    group chats are added. Shared by the recent-message read and the fuzzy
+    search so both accept the same filters, including the ``contact:N``
+    selector and a chat identifier passed as ``contact``.
+    """
+    if contact and chat_id:
+        return _scope_error("Error: Provide either contact or chat_id, not both.")
+
+    if contact:
+        # Convert to string to ensure phone numbers work properly
+        contact = str(contact).strip()
+        # A chat identifier is accepted anywhere a contact is.
+        if _CHAT_ID_RE.match(contact):
+            chat_id, contact = contact, None
 
     if chat_id:
         chat_id = str(chat_id).strip()
         if not chat_id:
-            return None, None, None, False, "Error: chat_id cannot be empty."
+            return _scope_error("Error: chat_id cannot be empty.")
         chat = _find_chat_by_identifier(chat_id)
         if not chat:
-            return (
-                None,
-                None,
-                None,
-                False,
-                (
-                    f"No group chat found with chat_id '{chat_id}'. "
-                    "Use tool_get_chats to list available group chats."
-                ),
+            return _scope_error(
+                f"No group chat found with chat_id '{chat_id}'. "
+                "Use tool_get_chats to list available group chats.",
             )
-        chat_row_id = chat["ROWID"]
-        chat_display_name = chat.get("display_name") or chat_id
-        # Only group chats (style 43) get the "[Name]" prefix; 1:1 and
-        # business chats (style 45) would misattribute the thread.
-        chat_is_group = chat.get("style") == 43
+        return _MessageScope(
+            chat_row_ids=_sibling_chat_rowids(chat),
+            chat_display_name=chat.get("display_name") or chat_id,
+            # Only group chats (style 43) get the "[Name]" prefix; 1:1 and
+            # business chats (style 45) would misattribute the thread.
+            chat_is_group=chat.get("style") == 43,
+        )
 
-    # If contact is specified, try to resolve it
-    if contact:
-        # Convert to string to ensure phone numbers work properly
-        contact = str(contact).strip()
+    if not contact:
+        return _MessageScope()
 
+    addresses: list[str] | None
+    label: str | None = None
+    if contact.lower().startswith("contact:"):
         # Handle contact selection format (contact:N)
-        if contact.lower().startswith("contact:"):
-            # Extract the number after the colon
-            contact_parts = contact.split(":", 1)
-            if len(contact_parts) < 2 or not contact_parts[1].strip():
-                return (
-                    None,
-                    None,
-                    None,
-                    False,
-                    (
-                        "Error: Invalid contact selection format. Use 'contact:N' "
-                        "where N is a positive number."
-                    ),
-                )
-
-            # Get the selected index (1-based)
-            try:
-                index = int(contact_parts[1].strip()) - 1
-            except ValueError:
-                return (
-                    None,
-                    None,
-                    None,
-                    False,
-                    (
-                        "Error: Contact selection must be a number. Use 'contact:N' "
-                        "where N is a positive number."
-                    ),
-                )
-
-            selection_error = _check_selection_index(index)
-            if selection_error is not None:
-                return None, None, None, False, selection_error
-
-            recent_matches = get_recent_contact_matches()
-            if not recent_matches:
-                return (
-                    None,
-                    None,
-                    None,
-                    False,
-                    (
-                        "No recent contact matches available. Please search for a "
-                        "contact first."
-                    ),
-                )
-
-            if index >= len(recent_matches):
-                return (
-                    None,
-                    None,
-                    None,
-                    False,
-                    (
-                        "Invalid selection. Please choose a number between 1 and "
-                        f"{len(recent_matches)}."
-                    ),
-                )
-
-            # Get the selected contact's phone number
-            contact = str(recent_matches[index]["phone"])
-
+        selected, selection_error = _select_recent_contact(contact)
+        if selected is None:
+            return _scope_error(selection_error or "Error: Invalid selection.")
+        addresses = [str(h) for h in selected.get("handles") or [selected["phone"]]]
+        label = selected.get("name")
+    else:
+        # "SMS;-;+15551234567" names the same person as "+15551234567".
+        contact = _GUID_PREFIX_RE.sub("", contact)
         # Check if contact might be a name rather than a phone number or email
         # If any character is NOT a phone/email character, treat as a name.
         # An address is named explicitly: it carries letters, so it would
@@ -1758,130 +2293,79 @@ def _resolve_message_scope(
         if not is_email_handle(contact) and not all(
             c.isdigit() or c in "+- ()@." for c in contact
         ):
-            # Try fuzzy matching
-            matches = find_contact_by_name(contact)
+            addresses, label, finished = _resolve_name_scope(contact)
+            if finished is not None:
+                return finished
+        else:
+            # A phone number or email of a saved contact reads that person's
+            # whole thread, across their other addresses too.
+            addresses, label = _addresses_for_address(contact)
 
-            # An exact chat display-name match outranks weak AddressBook noise:
-            # genuine name hits score 0.80+ (exact token 0.95, prefix 0.80+),
-            # so AddressBook hits all near the 0.60 floor alongside an exact
-            # chat match (e.g. "Poke" vs two unrelated humans) mean the chat.
-            chat_match = None
-            if not matches or _all_weak_matches(matches):
-                chat_match = _find_chat_by_display_name(contact)
+    addresses = addresses or [contact]
+    shown = label or addresses[0]
+    handle_ids = _handle_rowids_for_addresses(addresses)
+    if not handle_ids:
+        # Try a direct search in message table to see if any messages exist.
+        # Match on the digits of the canonical number so that a national
+        # input still finds a handle stored in international format.
+        normalized = digits_only(canonical_handle(addresses[0]) or addresses[0])
+        query = """
+        SELECT COUNT(*) as count
+        FROM message m
+        JOIN handle h ON m.handle_id = h.ROWID
+        WHERE h.id LIKE ?
+        """
+        results = query_messages_db(query, (f"%{normalized}%",))
 
-            if chat_match is not None and not isinstance(chat_match, list):
-                chat_row_id = chat_match["ROWID"]
-                chat_display_name = chat_match.get("display_name") or contact
-                chat_is_group = chat_match.get("style") == 43
-            elif chat_match is not None and not matches:
-                chat_list = "\n".join(
-                    [
-                        f"{i + 1}. {c['display_name']} "
-                        f"(chat ID: {c['chat_identifier']})"
-                        for i, c in enumerate(chat_match)
-                    ],
-                )
-                return (
-                    None,
-                    None,
-                    None,
-                    False,
-                    (
-                        f"Multiple chats found matching '{contact}'. Please specify "
-                        f"which one using 'chat_id' from tool_get_chats:\n{chat_list}"
-                    ),
-                )
-            elif not matches:
-                return (
-                    None,
-                    None,
-                    None,
-                    False,
-                    f"No contacts found matching '{contact}'.",
-                )
-            elif len(matches) == 1:
-                # Single match, use its phone number
-                contact = str(matches[0]["phone"])
-            else:
-                # Store the matches for later selection (shared contact:N store)
-                set_recent_contact_matches(matches)
+        if results and "error" not in results[0] and results[0].get("count", 0) == 0:
+            # No messages found but the query was valid
+            return _scope_error(f"No message history found with '{shown}'.")
+        # Could not find the handle at all
+        return _scope_error(
+            f"Could not find any messages with contact '{shown}'. "
+            "Verify the phone number or email is correct.",
+        )
 
-                # Multiple matches, return them all
-                contact_list = "\n".join(
-                    [
-                        f"{i + 1}. {c['name']} ({c['phone']})"
-                        for i, c in enumerate(matches[:10])
-                    ],
-                )
-                return (
-                    None,
-                    None,
-                    None,
-                    False,
-                    (
-                        f"Multiple contacts found matching '{contact}'. Please "
-                        "specify which one using 'contact:N' where N is the "
-                        f"number:\n{contact_list}"
-                    ),
-                )
+    chat_row_ids = _direct_chat_rowids(handle_ids)
+    if chat_row_ids:
+        return _MessageScope(
+            chat_row_ids=chat_row_ids,
+            handle_ids=handle_ids if include_group_chats else None,
+        )
+    # No one-to-one chat: all there is to show is what they wrote in groups.
+    note = None
+    if not include_group_chats:
+        note = (
+            f"(No one-to-one conversation with {shown} was found; showing "
+            "their messages in group chats.)"
+        )
+    return _MessageScope(handle_ids=handle_ids, note=note)
 
-        # At this point, contact should be a phone number or email, unless the
-        # chat display-name fallback above already resolved it (chat_row_id set).
-        if chat_row_id is None:
-            if "@" in contact:
-                # This is an email. Fold the case on both sides: handle.id compares
-                # case-sensitively, and the canonical form is lowercased.
-                query = "SELECT ROWID FROM handle WHERE id = ? COLLATE NOCASE"
-                results = query_messages_db(
-                    query,
-                    (canonical_handle(contact) or contact.strip(),),
-                )
-                if results and "error" not in results[0] and results:
-                    handle_ids = [row["ROWID"] for row in results]
-            else:
-                # This is a phone number - try various formats (returns all
-                # handles for multi-protocol)
-                handle_ids = find_handles_by_phone(contact)
 
-            if not handle_ids:
-                # Try a direct search in message table to see if any messages exist.
-                # Match on the digits of the canonical number so that a national
-                # input still finds a handle stored in international format.
-                normalized = digits_only(canonical_handle(contact) or contact)
-                query = """
-                SELECT COUNT(*) as count
-                FROM message m
-                JOIN handle h ON m.handle_id = h.ROWID
-                WHERE h.id LIKE ?
-                """
-                results = query_messages_db(query, (f"%{normalized}%",))
+def _label_for_message(
+    msg: dict[str, Any],
+    chat_contexts: dict[int, dict[str, Any]],
+    chat_labels: dict[int, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Return the label of the chat a message row belongs to, if known."""
+    message_id = _int_or_none(msg.get("ROWID"))
+    if message_id is None:
+        return None
+    context = chat_contexts.get(message_id)
+    if context is None:
+        return None
+    chat_row_id = _int_or_none(context.get("chat_row_id"))
+    return chat_labels.get(chat_row_id) if chat_row_id is not None else None
 
-                if (
-                    results
-                    and "error" not in results[0]
-                    and results[0].get("count", 0) == 0
-                ):
-                    # No messages found but the query was valid
-                    return (
-                        None,
-                        None,
-                        None,
-                        False,
-                        f"No message history found with '{contact}'.",
-                    )
-                # Could not find the handle at all
-                return (
-                    None,
-                    None,
-                    None,
-                    False,
-                    (
-                        f"Could not find any messages with contact '{contact}'. "
-                        "Verify the phone number or email is correct."
-                    ),
-                )
 
-    return handle_ids, chat_row_id, chat_display_name, chat_is_group, None
+def _message_direction(msg: dict[str, Any], chat_label: dict[str, Any] | None) -> str:
+    """Name the sender, and for a sent one-to-one message the recipient too."""
+    if not msg["is_from_me"]:
+        return get_contact_name(msg["handle_id"])
+    if chat_label is not None and not chat_label["is_group"]:
+        return f"You -> {chat_label['name']}"
+    # In a group the "[Group]" prefix already says where it went.
+    return "You"
 
 
 @bound_untrusted_output
@@ -1896,6 +2380,7 @@ def get_recent_messages(
     end_date: str | None = None,
     unread_only: bool = False,
     since_rowid: int | None = None,
+    include_group_chats: bool = False,
 ) -> str:
     """Get recent messages from the Messages app using attributedBody for content.
 
@@ -1912,6 +2397,9 @@ def get_recent_messages(
         unread_only: Return only inbound messages still marked unread.
         since_rowid: Return only messages newer than this message ROWID, in
             ascending order — the cursor form used for incremental reads.
+        include_group_chats: With ``contact``, also return what that person
+            wrote in group chats. By default a contact means the one-to-one
+            conversation only, with both sides of it.
 
     Returns:
         Formatted string with recent messages
@@ -1936,11 +2424,14 @@ def get_recent_messages(
         return "Error: offset cannot be negative."
     if since_rowid is not None and since_rowid < 0:
         return "Error: since_rowid cannot be negative."
-    handle_ids, chat_row_id, chat_display_name, chat_is_group, scope_error = (
-        _resolve_message_scope(contact, chat_id)
+    scope = _resolve_message_scope(
+        contact,
+        chat_id,
+        include_group_chats=include_group_chats,
     )
-    if scope_error is not None:
-        return scope_error
+    if scope.error is not None:
+        return scope.error
+    chat_display_name, chat_is_group = scope.chat_display_name, scope.chat_is_group
 
     # Time window: explicit dates win over the rolling `hours` window.
     window_clauses, window_params, date_error = _date_range_clauses(
@@ -1964,19 +2455,13 @@ def get_recent_messages(
         where_clauses = ["CAST(m.date AS TEXT) > ?"]
         params = [str(_to_apple_ns(hours_ago))]
 
-    # Add contact filter if handle_ids were found (support multiple handles
-    # for multi-protocol)
-    if handle_ids:
-        placeholders = ", ".join(["?" for _ in handle_ids])
-        where_clauses.append(f"m.handle_id IN ({placeholders})")
-        params.extend(handle_ids)
-
-    if chat_row_id is not None:
-        where_clauses.append(
-            "m.ROWID IN (SELECT message_id FROM chat_message_join "
-            "WHERE chat_id = ?)",
-        )
-        params.append(chat_row_id)
+    # A contact selects that person's one-to-one chats (every address and
+    # service), a chat_id selects that chat; both go through
+    # chat_message_join so the user's own replies are part of the result.
+    scope_clause, scope_params = scope.where()
+    if scope_clause:
+        where_clauses.append(scope_clause)
+        params.extend(scope_params)
 
     if unread_only:
         where_clauses.append("m.is_from_me = 0 AND m.is_read = 0")
@@ -2039,6 +2524,11 @@ def get_recent_messages(
         msg["ROWID"] for msg in messages if msg.get("ROWID") is not None
     ]
     attachments_by_msg = _attachments_for_message_ids(visible_ids)
+    # Which conversation each message belongs to, so a sent message can say
+    # who it went to and a group message can name its group.
+    chat_contexts = _chat_context_for_message_ids(visible_ids)
+    chat_labels = _chat_labels(chat_contexts)
+    shown_labels: list[dict[str, Any]] = []
 
     formatted_messages: list[str] = []
     for msg in messages:
@@ -2070,7 +2560,10 @@ def get_recent_messages(
                 msg["date"],
             )
 
-        direction = "You" if msg["is_from_me"] else get_contact_name(msg["handle_id"])
+        chat_label = _label_for_message(msg, chat_contexts, chat_labels)
+        if chat_label is not None and chat_label not in shown_labels:
+            shown_labels.append(chat_label)
+        direction = _message_direction(msg, chat_label)
         metadata = _message_metadata_tags(msg)
 
         # Check if this is a group chat
@@ -2078,6 +2571,9 @@ def get_recent_messages(
         group_chat_name = chat_mapping.get(roomnames) if roomnames else None
         if not group_chat_name and chat_display_name and chat_is_group:
             group_chat_name = chat_display_name
+        if not group_chat_name and chat_label is not None and chat_label["is_group"]:
+            # Covers untitled groups, which the chat mapping cannot name.
+            group_chat_name = chat_label["name"]
 
         message_prefix = f"[{date_str}]"
         if group_chat_name:
@@ -2103,11 +2599,11 @@ def get_recent_messages(
             f"messages may exist - call again with offset={offset + limit}.)",
         )
 
-    return "\n".join(formatted_messages)
+    header = _chat_legend(shown_labels)
+    if scope.note:
+        header.insert(0, scope.note)
+    return "\n".join([*header, *formatted_messages])
 
-
-# Chat styles macOS writes into chat.style. Anything else is a 1:1 thread.
-_CONVERSATION_STYLES: dict[int, str] = {43: "group", 45: "business"}
 
 # Upper bound for one tool_wait_for_new_messages call. The MCP stdio transport
 # has no server push, so waiting is a bounded poll; a client that needs a longer
@@ -2115,86 +2611,584 @@ _CONVERSATION_STYLES: dict[int, str] = {43: "group", 45: "business"}
 _MAX_WAIT_SECONDS = 300
 _WAIT_BATCH_LIMIT = 50
 
+# chat.style: 43 is a group chat, 45 a one-to-one chat. Apple Business Chat
+# threads are one-to-one chats whose identifier is a "urn:biz:" address.
+_GROUP_CHAT_STYLE = 43
+_BUSINESS_CHAT_PREFIX = "urn:biz:"
 
-def _conversation_kind(style: Any) -> str:
-    """Map a chat.style value to a human label; unknown styles are direct."""
+# message.associated_message_type: 2000-2999 adds a tapback to another message
+# and 3000-3999 removes one. A non-zero item_type is a system row (a group was
+# renamed, someone joined or left). None of these is a message in its own right.
+_REAL_MESSAGE_SQL = (
+    "(IFNULL(m.associated_message_type, 0) NOT BETWEEN 2000 AND 3999 "
+    "AND IFNULL(m.item_type, 0) = 0)"
+)
+# How a tapback reads in "you ___ their last message".
+_REACTION_VERBS: dict[int, str] = {
+    2000: "loved",
+    2001: "liked",
+    2002: "disliked",
+    2003: "laughed at",
+    2004: "emphasized",
+    2005: "questioned",
+}
+_REACTION_ADDED_SQL = "m.associated_message_type BETWEEN 2000 AND 2999"
+
+# North American toll-free area codes: overwhelmingly automated senders.
+_TOLL_FREE_PREFIXES = tuple(
+    f"+1{code}" for code in ("800", "833", "844", "855", "866", "877", "888")
+)
+_SHORT_CODE_MAX_DIGITS = 6
+_PREVIEW_CHARS = 160
+_LAST_FROM_CHOICES = ("anyone", "me", "them")
+_KIND_CHOICES = ("all", "direct", "group")
+
+
+def _conversation_kind(style: Any, identifier: str | None = None) -> str:
+    """Label a chat as group, business, or direct (one-to-one)."""
+    if _int_or_none(style) == _GROUP_CHAT_STYLE:
+        return "group"
+    if identifier and str(identifier).lower().startswith(_BUSINESS_CHAT_PREFIX):
+        return "business"
+    return "direct"
+
+
+def _automated_sender_reason(identifier: str) -> str | None:
+    """Say why a one-to-one sender looks automated, or None for a person.
+
+    Only structural signs count: a short code, a sender name instead of a
+    number, a business chat, or a toll-free number. An unknown ordinary number
+    is treated as a person; a stranger texting for the first time is exactly
+    who should not be hidden.
+    """
+    ident = identifier.strip()
+    if not ident:
+        return None
+    if ident.lower().startswith(_BUSINESS_CHAT_PREFIX):
+        return "business chat"
+    if is_email_handle(ident):
+        return None
+    if any(ch.isalpha() for ch in ident):
+        return "sender name"
+    digits = digits_only(ident)
+    if digits and len(digits) <= _SHORT_CODE_MAX_DIGITS:
+        return "short code"
+    canonical = canonical_handle(ident) or ident
+    if canonical.startswith(_TOLL_FREE_PREFIXES):
+        return "toll-free number"
+    return None
+
+
+def _format_local_time(apple_ts: Any) -> str:
+    """Render an Apple timestamp in local time, or "unknown"."""
+    value = _int_or_none(apple_ts)
+    if not value:
+        return "unknown"
     try:
-        return _CONVERSATION_STYLES.get(int(style), "direct")
-    except (TypeError, ValueError):
-        return "direct"
+        return _from_apple_ns(value).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, OverflowError):
+        return "unknown"
+
+
+def _message_preview(row: dict[str, Any] | None) -> str:
+    """One-line preview of a message row for a conversation listing."""
+    if row is None:
+        return ""
+    body = row.get("text")
+    if not body and row.get("attributedBody"):
+        body = extract_body_from_attributed(row["attributedBody"])
+    if not body:
+        return "(no text)"
+    if _is_attachment_placeholder_body(body):
+        return "[attachment]"
+    return neutralize_untrusted_text(" ".join(str(body).split()), _PREVIEW_CHARS)
+
+
+def _max_or_none(*values: Any) -> int | None:
+    """Largest of the given timestamps, ignoring missing ones."""
+    present = [v for v in (_int_or_none(value) for value in values) if v is not None]
+    return max(present) if present else None
+
+
+def _load_conversations() -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Build one entry per conversation from every chat row.
+
+    Returns ``(conversations, error)``. Messages keeps a separate chat row per
+    service and per address, so a single person is often spread over several:
+    chat rows for the same saved contact (or, for an unsaved sender, the same
+    address) are merged into one conversation. Group chats are merged only
+    with other rows of the same chat identifier.
+    """
+    chats = query_messages_db(
+        "SELECT c.ROWID AS chat_row_id, c.chat_identifier AS chat_identifier, "
+        "c.display_name AS display_name, c.style AS style FROM chat c",
+    )
+    if chats and "error" in chats[0]:
+        return None, f"Error accessing chats: {chats[0]['error']}"
+
+    stats = query_messages_db(
+        f"""
+        SELECT
+            cmj.chat_id AS chat_row_id,
+            COUNT(*) AS message_count,
+            SUM(CASE WHEN m.is_from_me = 0 AND m.is_read = 0 THEN 1 ELSE 0 END)
+                AS unread_count,
+            MAX(m.date) AS last_any,
+            MAX(CASE WHEN {_REAL_MESSAGE_SQL} THEN m.date END) AS last_real,
+            MAX(CASE WHEN {_REAL_MESSAGE_SQL} AND m.is_from_me = 1 THEN m.date END)
+                AS last_me,
+            MAX(CASE WHEN {_REAL_MESSAGE_SQL} AND m.is_from_me = 0 THEN m.date END)
+                AS last_them,
+            MAX(CASE WHEN {_REACTION_ADDED_SQL} AND m.is_from_me = 1 THEN m.date END)
+                AS reacted_me,
+            MAX(CASE WHEN {_REACTION_ADDED_SQL} AND m.is_from_me = 0 THEN m.date END)
+                AS reacted_them
+        FROM chat_message_join cmj
+        JOIN message m ON m.ROWID = cmj.message_id
+        GROUP BY cmj.chat_id
+        """,
+    )
+    if stats and "error" in stats[0]:
+        return None, f"Error accessing chats: {stats[0]['error']}"
+    stats_by_chat = {
+        chat_row_id: row
+        for row in stats
+        if (chat_row_id := _int_or_none(row.get("chat_row_id"))) is not None
+    }
+
+    members = query_messages_db(
+        "SELECT chj.chat_id AS chat_row_id, h.id AS handle "
+        "FROM chat_handle_join chj JOIN handle h ON h.ROWID = chj.handle_id "
+        "ORDER BY chj.chat_id, h.ROWID",
+    )
+    handles_by_chat: dict[int, list[str]] = {}
+    if members and "error" not in members[0]:
+        for row in members:
+            chat_row_id = _int_or_none(row.get("chat_row_id"))
+            if chat_row_id is not None and row.get("handle"):
+                handles_by_chat.setdefault(chat_row_id, []).append(str(row["handle"]))
+
+    conversations: dict[tuple[str, str], dict[str, Any]] = {}
+    for chat in chats:
+        chat_row_id = _int_or_none(chat.get("chat_row_id"))
+        if chat_row_id is None:
+            continue
+        chat_stats = stats_by_chat.get(chat_row_id)
+        if chat_stats is None:
+            continue  # a chat row with no messages is not a conversation
+        identifier = str(chat.get("chat_identifier") or "")
+        kind = _conversation_kind(chat.get("style"), identifier)
+        handles = handles_by_chat.get(chat_row_id, [])
+
+        name: str | None
+        if kind == "group":
+            key = ("group", identifier or str(chat_row_id))
+            name = chat.get("display_name") or None
+        else:
+            address = handles[0] if handles else identifier
+            person, name = _person_for_handle(address)
+            key = ("person", person)
+            if not name:
+                # Business chats carry their name on the chat, not in Contacts.
+                name = chat.get("display_name") or None
+
+        conversation = conversations.get(key)
+        if conversation is None:
+            conversation = {
+                "kind": kind,
+                "name": name,
+                "chat_row_ids": [],
+                "chat_ids": [],
+                "handles": [],
+                "message_count": 0,
+                "unread_count": 0,
+                "last_any": None,
+                "last_real": None,
+                "last_me": None,
+                "last_them": None,
+                "reacted_me": None,
+                "reacted_them": None,
+            }
+            conversations[key] = conversation
+        conversation["name"] = conversation["name"] or name
+        conversation["chat_row_ids"].append(chat_row_id)
+        if identifier and identifier not in conversation["chat_ids"]:
+            conversation["chat_ids"].append(identifier)
+        for handle in handles:
+            if handle not in conversation["handles"]:
+                conversation["handles"].append(handle)
+        conversation["message_count"] += (
+            _int_or_none(chat_stats.get("message_count")) or 0
+        )
+        conversation["unread_count"] += (
+            _int_or_none(chat_stats.get("unread_count")) or 0
+        )
+        for field in (
+            "last_any",
+            "last_real",
+            "last_me",
+            "last_them",
+            "reacted_me",
+            "reacted_them",
+        ):
+            conversation[field] = _max_or_none(
+                conversation[field], chat_stats.get(field)
+            )
+
+    result = list(conversations.values())
+    for conversation in result:
+        last_me, last_them = conversation["last_me"], conversation["last_them"]
+        if last_me is None and last_them is None:
+            conversation["last_from"] = None
+        elif last_them is None or (last_me is not None and last_me >= last_them):
+            conversation["last_from"] = "me"
+        else:
+            conversation["last_from"] = "them"
+        if conversation["kind"] == "group":
+            conversation["automated"] = None
+            if not conversation["name"]:
+                conversation["name"] = _unnamed_group_label(conversation["handles"])
+        else:
+            addresses = conversation["handles"] or conversation["chat_ids"]
+            reasons = [_automated_sender_reason(address) for address in addresses]
+            conversation["automated"] = reasons[0] if reasons and all(reasons) else None
+            if not conversation["name"]:
+                conversation["name"] = addresses[0] if addresses else "unknown"
+    return result, None
+
+
+def _rows_by_chat_and_date(
+    wanted: Sequence[tuple[Sequence[int], int]],
+) -> dict[tuple[int, int], dict[str, Any]]:
+    """Fetch message rows by ``(chat row id, date)`` for the dates in ``wanted``."""
+    dates = sorted({date for _chat_row_ids, date in wanted})
+    found: dict[tuple[int, int], dict[str, Any]] = {}
+    for start in range(0, len(dates), 400):
+        chunk = dates[start : start + 400]
+        placeholders = ", ".join("?" for _ in chunk)
+        rows = query_messages_db(
+            f"""
+            SELECT
+                cmj.chat_id AS chat_row_id,
+                m.ROWID AS message_row_id,
+                m.guid AS guid,
+                m.date AS date,
+                m.text AS text,
+                m.attributedBody AS attributedBody,
+                m.is_from_me AS is_from_me,
+                m.handle_id AS handle_id,
+                m.associated_message_type AS associated_message_type,
+                m.associated_message_guid AS associated_message_guid
+            FROM message m
+            JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+            WHERE m.date IN ({placeholders})
+            """,
+            tuple(chunk),
+        )
+        if not rows or "error" in rows[0]:
+            continue
+        for row in rows:
+            chat_row_id = _int_or_none(row.get("chat_row_id"))
+            date = _int_or_none(row.get("date"))
+            if chat_row_id is not None and date is not None:
+                found.setdefault((chat_row_id, date), row)
+    return found
+
+
+def _count_waiting_messages(chat_row_ids: Sequence[int], since: int | None) -> int:
+    """Count real messages from the other side newer than ``since``."""
+    placeholders = ", ".join("?" for _ in chat_row_ids)
+    rows = query_messages_db(
+        f"""
+        SELECT COUNT(*) AS waiting
+        FROM chat_message_join cmj
+        JOIN message m ON m.ROWID = cmj.message_id
+        WHERE cmj.chat_id IN ({placeholders})
+          AND m.is_from_me = 0
+          AND {_REAL_MESSAGE_SQL}
+          AND m.date > ?
+        """,
+        (*chat_row_ids, since or 0),
+    )
+    if not rows or "error" in rows[0]:
+        return 0
+    return _int_or_none(rows[0].get("waiting")) or 0
+
+
+def _describe_conversation(
+    position: int,
+    conversation: dict[str, Any],
+    rows: dict[tuple[int, int], dict[str, Any]],
+) -> list[str]:
+    """Render one conversation as a headline plus indented detail lines."""
+
+    def row_at(date: int | None) -> dict[str, Any] | None:
+        if date is None:
+            return None
+        for chat_row_id in conversation["chat_row_ids"]:
+            row = rows.get((chat_row_id, date))
+            if row is not None:
+                return row
+        return None
+
+    is_group = conversation["kind"] == "group"
+    last_real, last_from = conversation["last_real"], conversation["last_from"]
+    last_me, last_them = conversation["last_me"], conversation["last_them"]
+    last_row = row_at(last_real)
+    name = neutralize_untrusted_text(str(conversation["name"]))
+    shown_name = f"[{name}]" if is_group else name
+
+    if last_from == "me":
+        sender = "you"
+    elif is_group and last_row is not None:
+        sender = neutralize_untrusted_text(get_contact_name(last_row.get("handle_id")))
+    else:
+        sender = "them"
+    if last_real is None:
+        headline = "reactions only, no messages"
+    else:
+        headline = (
+            f"last message {_format_local_time(last_real)} from {sender}: "
+            f'"{_message_preview(last_row)}"'
+        )
+    lines = [f"{position}. {shown_name} [{conversation['kind']}] - {headline}"]
+
+    chat_ids = ", ".join(neutralize_untrusted_text(c) for c in conversation["chat_ids"])
+    details = [f"chat ID: {chat_ids or 'unknown'}"]
+    if is_group:
+        details.append(f"{len(conversation['handles'])} other participant(s)")
+    elif conversation["handles"] != conversation["chat_ids"]:
+        handles = ", ".join(
+            neutralize_untrusted_text(h) for h in conversation["handles"]
+        )
+        details.append(f"handles: {handles}")
+    details.append(
+        f"{conversation['message_count']} message(s), "
+        f"{conversation['unread_count']} unread",
+    )
+    if conversation["automated"]:
+        details.append(f"automated sender ({conversation['automated']})")
+    lines.append("   " + " | ".join(details))
+
+    other_side = "them" if not is_group else "others"
+    # In a group nobody is owed an answer in particular, so only one-to-one
+    # threads are described as awaiting a reply.
+    lead = "others wrote last" if is_group else "awaiting your reply"
+    if last_from == "them":
+        waiting = _count_waiting_messages(conversation["chat_row_ids"], last_me)
+        if last_me is None:
+            lines.append(
+                f"   {lead}: {waiting} message(s) from {other_side}; "
+                "you have never written in this conversation",
+            )
+        else:
+            lines.append(
+                f"   {lead}: {waiting} message(s) from {other_side} "
+                f"since your last on {_format_local_time(last_me)}: "
+                f'"{_message_preview(row_at(last_me))}"',
+            )
+        reaction = _reaction_note(
+            row_at(conversation["reacted_me"]),
+            last_row,
+            who="you",
+            whose="their",
+        )
+    elif last_from == "me":
+        if last_them is None:
+            lines.append(f"   you wrote last; no messages from {other_side} yet")
+        else:
+            lines.append(
+                f"   you wrote last; their last was {_format_local_time(last_them)}: "
+                f'"{_message_preview(row_at(last_them))}"',
+            )
+        reaction = _reaction_note(
+            row_at(conversation["reacted_them"]),
+            last_row,
+            who="they",
+            whose="your",
+        )
+    else:
+        reaction = None
+    if reaction:
+        lines.append(f"   {reaction}")
+    return lines
+
+
+def _reaction_note(
+    reaction_row: dict[str, Any] | None,
+    last_row: dict[str, Any] | None,
+    *,
+    who: str,
+    whose: str,
+) -> str | None:
+    """Describe a tapback left after the last real message, if there is one.
+
+    A tapback is not a reply, but it does show the message was seen, which is
+    worth knowing when judging whether a conversation is waiting on someone.
+    """
+    if reaction_row is None or last_row is None:
+        return None
+    reacted_at = _int_or_none(reaction_row.get("date"))
+    last_at = _int_or_none(last_row.get("date"))
+    if reacted_at is None or last_at is None or reacted_at <= last_at:
+        return None
+    code = _int_or_none(reaction_row.get("associated_message_type")) or 0
+    label = _REACTION_VERBS.get(code, "reacted to")
+    target = str(reaction_row.get("associated_message_guid") or "")
+    last_guid = str(last_row.get("guid") or "")
+    if last_guid and target.endswith(last_guid):
+        return f"{who} {label} {whose} last message (a tapback, not a reply)"
+    return f"{who} {label} an earlier message afterwards (a tapback, not a reply)"
 
 
 @bound_untrusted_output
-def list_conversations(limit: int = 50, unread_only: bool = False) -> str:
-    """List every conversation, most recent activity first.
+def list_conversations(
+    limit: int = 50,
+    unread_only: bool = False,
+    *,
+    offset: int = 0,
+    kind: str = "all",
+    last_from: str = "anyone",
+    include_automated: bool = False,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> str:
+    """List conversations, most recent activity first, one per person or group.
 
     Unlike ``get_chat_mapping`` (named group chats only), this covers 1:1,
-    business, and group threads, with message and unread counts, so a client can
-    discover a conversation and then page it with ``get_recent_messages`` or
-    ``fuzzy_search_messages``.
+    business, and group threads. Each entry names the other person or group,
+    says who wrote last and what, and gives the chat ID to read the thread with
+    ``get_recent_messages``. One person's separate chat rows (phone and email,
+    iMessage and SMS) are merged into a single entry.
+
+    ``last_from`` is how to ask who is waiting on whom: ``"them"`` lists the
+    conversations where the other side wrote last (waiting on a reply from the
+    user) and ``"me"`` the ones where the user wrote last. Tapbacks are not
+    messages, so they never change who wrote last; they are noted on the
+    entry. Nothing is judged beyond that: a thread ending in "thanks!" is
+    still listed, and deciding whether it needs an answer is left to the
+    reader.
 
     Args:
         limit: Maximum number of conversations to return (default 50).
         unread_only: Return only conversations with at least one unread message.
+        offset: Number of conversations to skip, for paging.
+        kind: "all", "direct" (one-to-one and business), or "group".
+        last_from: "anyone", "me", or "them" - who sent the last message.
+        include_automated: Include short codes, sender names, business chats
+            and toll-free numbers, which are hidden by default.
+        start_date: Inclusive ISO date "YYYY-MM-DD" (UTC). Keeps conversations
+            whose last message is on or after it. Optional.
+        end_date: Inclusive ISO date "YYYY-MM-DD" (UTC). Keeps conversations
+            whose last message is on or before it. Optional.
 
     """
     if limit <= 0:
         return "Error: limit must be positive."
     if limit > _MAX_MESSAGE_LIMIT:
         return f"Error: limit must be at most {_MAX_MESSAGE_LIMIT}."
+    if offset < 0:
+        return "Error: offset cannot be negative."
+    if kind not in _KIND_CHOICES:
+        return f"Error: kind must be one of {', '.join(_KIND_CHOICES)}."
+    if last_from not in _LAST_FROM_CHOICES:
+        return f"Error: last_from must be one of {', '.join(_LAST_FROM_CHOICES)}."
+    start_ns: int | None = None
+    end_ns: int | None = None
+    if start_date:
+        parsed = _parse_iso_date(start_date)
+        if parsed is None:
+            return f"Error: start_date must be YYYY-MM-DD, got '{start_date}'."
+        start_ns = _to_apple_ns(parsed)
+    if end_date:
+        parsed = _parse_iso_date(end_date)
+        if parsed is None:
+            return f"Error: end_date must be YYYY-MM-DD, got '{end_date}'."
+        end_ns = _to_apple_ns(parsed + timedelta(days=1))
 
-    query = """
-    SELECT
-        c.ROWID AS chat_row_id,
-        c.chat_identifier AS chat_identifier,
-        c.display_name AS display_name,
-        c.style AS style,
-        COUNT(m.ROWID) AS message_count,
-        SUM(CASE WHEN m.is_from_me = 0 AND m.is_read = 0 THEN 1 ELSE 0 END)
-            AS unread_count,
-        MAX(m.date) AS last_message_date
-    FROM chat c
-    LEFT JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
-    LEFT JOIN message m ON m.ROWID = cmj.message_id
-    GROUP BY c.ROWID, c.chat_identifier, c.display_name, c.style
-    ORDER BY last_message_date IS NULL, last_message_date DESC
-    LIMIT ?
-    """
-    rows = query_messages_db(query, (limit,))
-    if not rows:
+    conversations, error = _load_conversations()
+    if conversations is None:
+        return error or "Error accessing chats."
+    if not conversations:
         return "No conversations found."
-    if "error" in rows[0]:
-        return f"Error accessing chats: {rows[0]['error']}"
 
-    lines: list[str] = []
-    for row in rows:
-        if unread_only and not row.get("unread_count"):
+    hidden_automated = 0
+    matching: list[dict[str, Any]] = []
+    for conversation in conversations:
+        activity = conversation["last_real"] or conversation["last_any"] or 0
+        conversation["activity"] = activity
+        if kind == "direct" and conversation["kind"] == "group":
             continue
-        name = row.get("display_name") or row.get("chat_identifier") or "unknown"
-        last = row.get("last_message_date")
-        try:
-            last_str = (
-                _from_apple_ns(int(last)).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-                if last
-                else "no messages"
-            )
-        except (ValueError, TypeError, OverflowError):
-            last_str = "unknown"
-        identifier = neutralize_untrusted_text(str(row.get("chat_identifier") or ""))
-        lines.append(
-            f"{len(lines) + 1}. [{_conversation_kind(row.get('style'))}] "
-            f"{neutralize_untrusted_text(str(name))} (chat ID: {identifier}) - "
-            f"{row.get('message_count') or 0} message(s), "
-            f"{row.get('unread_count') or 0} unread, last {last_str}",
+        if kind == "group" and conversation["kind"] != "group":
+            continue
+        if unread_only and not conversation["unread_count"]:
+            continue
+        if last_from != "anyone" and conversation["last_from"] != last_from:
+            continue
+        if start_ns is not None and activity < start_ns:
+            continue
+        if end_ns is not None and activity >= end_ns:
+            continue
+        if conversation["automated"] and not include_automated:
+            hidden_automated += 1
+            continue
+        matching.append(conversation)
+
+    hidden_note = (
+        f"({hidden_automated} automated conversation(s) hidden - short codes, "
+        "sender names, business chats, toll-free numbers; pass "
+        "include_automated=true to list them.)"
+        if hidden_automated
+        else ""
+    )
+    if not matching:
+        empty = "No conversations match these filters."
+        if unread_only:
+            empty = "No conversations with unread messages found."
+        return f"{empty}\n{hidden_note}".strip()
+
+    matching.sort(key=operator.itemgetter("activity"), reverse=True)
+    page = matching[offset : offset + limit]
+    if not page:
+        return (
+            f"No conversations at offset {offset}; {len(matching)} match these "
+            "filters."
         )
 
-    if not lines:
-        return "No conversations with unread messages found."
+    wanted: list[tuple[Sequence[int], int]] = [
+        (conversation["chat_row_ids"], date)
+        for conversation in page
+        for date in (
+            conversation["last_real"],
+            conversation["last_me"],
+            conversation["last_them"],
+            conversation["reacted_me"],
+            conversation["reacted_them"],
+        )
+        if date is not None
+    ]
+    rows = _rows_by_chat_and_date(wanted)
 
-    return f"Found {len(lines)} conversation(s):\n" + "\n".join(lines)
+    newest = _max_or_none(*(c["last_any"] for c in conversations))
+    lines = [
+        f"Conversations {offset + 1}-{offset + len(page)} of {len(matching)}, most "
+        f"recent first. Newest message in the database: {_format_local_time(newest)} "
+        "(a reply sent from another device shows up only once it has synced "
+        "to this Mac).",
+    ]
+    for index, conversation in enumerate(page):
+        lines.extend(_describe_conversation(offset + index + 1, conversation, rows))
+    remaining = len(matching) - (offset + len(page))
+    if remaining > 0:
+        lines.append(
+            f"({remaining} more conversation(s) match - call again with "
+            f"offset={offset + len(page)}.)",
+        )
+    if hidden_note:
+        lines.append(hidden_note)
+    return "\n".join(lines)
 
 
-@bound_untrusted_output
 def wait_for_new_messages(
     since_rowid: int = 0,
     timeout_seconds: float = 30.0,
@@ -2274,6 +3268,7 @@ def fuzzy_search_messages(
     start_date: str | None = None,
     end_date: str | None = None,
     limit: int = 100,
+    include_group_chats: bool = False,
 ) -> str:
     """Fuzzy search for messages containing the search_term within the last N hours.
 
@@ -2291,6 +3286,8 @@ def fuzzy_search_messages(
         start_date: Inclusive ISO date "YYYY-MM-DD" (UTC). Optional.
         end_date: Inclusive ISO date "YYYY-MM-DD" (UTC). Optional.
         limit: Maximum number of ranked matches to return (default: 100).
+        include_group_chats: With ``contact``, also search what that person
+            wrote in group chats, not only the one-to-one conversation.
 
     Returns:
         Formatted string with matching messages and scores, or an error
@@ -2316,11 +3313,13 @@ def fuzzy_search_messages(
     if limit <= 0:
         return "Error: limit must be positive."
 
-    handle_ids, chat_row_id, chat_display_name, chat_is_group, scope_error = (
-        _resolve_message_scope(contact, chat_id)
+    scope = _resolve_message_scope(
+        contact,
+        chat_id,
+        include_group_chats=include_group_chats,
     )
-    if scope_error is not None:
-        return scope_error
+    if scope.error is not None:
+        return scope.error
 
     # Build the SQL query — use a LIKE pre-filter on the text column to let
     # SQLite do the heavy lifting for exact substring matches.  Messages
@@ -2354,17 +3353,10 @@ def fuzzy_search_messages(
     where_clauses = [*time_clauses, like_clause]
     params_list: list[Any] = [*time_params, like_param]
 
-    if handle_ids:
-        placeholders = ", ".join(["?" for _ in handle_ids])
-        where_clauses.append(f"m.handle_id IN ({placeholders})")
-        params_list.extend(handle_ids)
-
-    if chat_row_id is not None:
-        where_clauses.append(
-            "m.ROWID IN (SELECT message_id FROM chat_message_join "
-            "WHERE chat_id = ?)",
-        )
-        params_list.append(chat_row_id)
+    scope_clause, scope_params = scope.where()
+    if scope_clause:
+        where_clauses.append(scope_clause)
+        params_list.extend(scope_params)
 
     # Ranking happens in Python, so fetch a multiple of the requested page and
     # keep the existing soft cap as the ceiling on one query's cost.
@@ -2464,6 +3456,9 @@ def fuzzy_search_messages(
         if m[1].get("ROWID") is not None
     ]
     attachments_by_msg = _attachments_for_message_ids(matched_ids)
+    chat_contexts = _chat_context_for_message_ids(matched_ids)
+    chat_labels = _chat_labels(chat_contexts)
+    shown_labels: list[dict[str, Any]] = []
 
     formatted_results: list[str] = []
     for _matched_text, msg_dict, score in matched_messages_with_scores:
@@ -2477,12 +3472,15 @@ def fuzzy_search_messages(
         date_val = _from_apple_ns(int(msg_dict["date"]))
         date_str = date_val.astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
-        direction = (
-            "You" if msg_dict["is_from_me"] else get_contact_name(msg_dict["handle_id"])
-        )
+        chat_label = _label_for_message(msg_dict, chat_contexts, chat_labels)
+        if chat_label is not None and chat_label not in shown_labels:
+            shown_labels.append(chat_label)
+        direction = _message_direction(msg_dict, chat_label)
         metadata = _message_metadata_tags(msg_dict)
         cache_roomnames = msg_dict.get("cache_roomnames")
         group_chat_name = chat_mapping.get(cache_roomnames) if cache_roomnames else None
+        if not group_chat_name and chat_label is not None and chat_label["is_group"]:
+            group_chat_name = chat_label["name"]
         message_prefix = f"[{date_str}] (Score: {score:.2f})" + (
             f" [{group_chat_name}]" if group_chat_name else ""
         )
@@ -2510,6 +3508,11 @@ def fuzzy_search_messages(
             f"(Showing the {limit} best matches; raise 'limit' or narrow the "
             "time window for more.)\n"
         )
+    if scope.note:
+        header += scope.note + "\n"
+    legend = _chat_legend(shown_labels)
+    if legend:
+        header += "\n".join(legend) + "\n"
     return header + "\n".join(formatted_results)
 
 

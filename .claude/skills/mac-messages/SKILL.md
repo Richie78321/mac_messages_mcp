@@ -34,7 +34,7 @@ data before assuming a lookup result of "no messages" is real:
 | --- | --- |
 | Recent messages, filtered by contact, chat, date range, or unread | `tool_get_recent_messages` |
 | Message text matching a phrase, scoped to a contact or chat | `tool_fuzzy_search_messages` |
-| Every conversation with kind, counts, and last activity | `tool_list_conversations` |
+| Every conversation: who it is with, who wrote last, and what; who is waiting on a reply | `tool_list_conversations` |
 | Block until a newer message arrives | `tool_wait_for_new_messages` |
 | Contact name to send-ready number(s) | `tool_find_contact` |
 | Send-ready group chat names and IDs | `tool_get_chats` |
@@ -54,13 +54,13 @@ Read-only: `tool_get_recent_messages`, `tool_fuzzy_search_messages`,
 `tool_send_message` and `tool_schedule_message` send real messages;
 `tool_create_contact` changes Contacts.
 
-The server also exposes three prompts that script read-only flows:
-`triage_unread_messages`, `summarize_recent_messages`, and `draft_reply`. They
-never send anything.
+The server also exposes four prompts that script read-only flows:
+`triage_unread_messages`, `find_unanswered_messages`,
+`summarize_recent_messages`, and `draft_reply`. They never send anything.
 
 ## Reading messages
 
-`tool_get_recent_messages(hours=24, contact=None, chat_id=None, *, limit=100, offset=0, start_date=None, end_date=None, unread_only=False, since_rowid=None)`
+`tool_get_recent_messages(hours=24, contact=None, chat_id=None, *, limit=100, offset=0, start_date=None, end_date=None, unread_only=False, since_rowid=None, include_group_chats=False)`
 
 - `hours` counts back from now; `24` is the default. `hours=0` is not special
   here and returns no rows — use a large value or
@@ -70,7 +70,20 @@ never send anything.
 - Pass **either** `contact` **or** `chat_id`, never both. `contact` accepts a
   name, an E.164 number, an email address, or a `contact:N` selector from a
   previous ambiguous match; `chat_id` comes from `tool_get_chats` or
-  `tool_list_conversations`, with or without the `iMessage;-;` prefix.
+  `tool_list_conversations`, with or without the `iMessage;-;` prefix. A chat
+  ID passed as `contact` is read as a `chat_id`.
+- `contact` means the one-to-one conversation with that person: both sides of
+  it, across every number and email the contact has and across iMessage, SMS
+  and RCS. An exact full-name match wins over partial ones. When a name is
+  still ambiguous the reply lists each person with their addresses and the
+  date of their last message; pick one with `contact:N`.
+- `include_group_chats=true` adds what that person wrote in group chats. If
+  someone has no one-to-one thread at all, their group messages are returned
+  with a note saying so.
+- A message the user sent reads `You -> Name` in a one-to-one chat and
+  `[Group] You` in a group; untitled groups are named after their members. The
+  result opens with `Conversations in this result:`, giving the chat ID of each
+  conversation that appears.
 - `limit` (default 100, max 1000) and `offset` page newest-first; when a page
   fills, the output names the next `offset` to use.
 - `unread_only=true` returns only inbound messages still marked unread.
@@ -81,7 +94,7 @@ never send anything.
 - Message lines may carry service and state tags such as `[iMessage]`, `[SMS]`,
   `[unread]`, `[not delivered]`, `[reply]`, or `[tapback: liked]`.
 
-`tool_fuzzy_search_messages(search_term, hours=720, threshold=0.6, *, contact=None, chat_id=None, start_date=None, end_date=None, limit=100)`
+`tool_fuzzy_search_messages(search_term, hours=720, threshold=0.6, *, contact=None, chat_id=None, start_date=None, end_date=None, limit=100, include_group_chats=False)`
 
 - `hours` defaults to 30 days; `hours=0` searches all available history.
 - `threshold` runs from `0.0` to `1.0`; lower it (for example `0.5`) when the
@@ -91,10 +104,30 @@ never send anything.
 - Each result line carries a `Score:`; prefer higher-scoring matches when the
   search term is short.
 
-`tool_list_conversations(limit=50, unread_only=False)` lists every conversation
-with its kind (direct, group, business), message count, unread count, and last
-activity. Use it to find a thread ID or to triage unread work; use
-`tool_get_chats` when you only need send-ready group chat IDs.
+`tool_list_conversations(limit=50, unread_only=False, *, offset=0, kind="all", last_from="anyone", include_automated=False, start_date=None, end_date=None)`
+lists conversations newest first, one per person or group.
+
+- A person's separate threads (phone and email, iMessage and SMS) are one
+  entry, named from Contacts. Each entry gives the kind (direct, group,
+  business), the last message with its time, sender and a short preview, the
+  chat ID(s), and message and unread counts.
+- `last_from="them"` lists conversations where the other side wrote last, and
+  adds how many messages are waiting and the user's own last message. With
+  `kind="direct"` this answers "who have I not replied to?". `last_from="me"`
+  answers "who has not replied to me?".
+- Tapbacks are not messages and never change who wrote last. A tapback left
+  after the last message is noted on the entry.
+- Nothing is filtered by content: a thread ending in "thanks!" is listed, and
+  whether it needs an answer is your call.
+- Short codes, sender names, business chats and toll-free numbers are hidden
+  unless `include_automated=true`; the result says how many were hidden.
+- `start_date` / `end_date` keep conversations whose last message falls in the
+  range. `limit` and `offset` page; the output names the next `offset`.
+- The first line gives the newest message in the database. A reply sent from
+  the user's phone appears only after it has synced to the Mac, so a thread
+  can look unanswered when it is not.
+
+Use `tool_get_chats` when you only need send-ready group chat IDs.
 
 `tool_wait_for_new_messages(since_rowid=0, timeout_seconds=30, poll_interval=1, contact=None, chat_id=None)` is a bounded poll, not a push: it returns
 newer messages or an empty result when the timeout expires (max 300 seconds).
