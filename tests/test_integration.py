@@ -5,6 +5,7 @@ Tests all MCP tools to ensure they don't crash and handle edge cases properly.
 """
 
 import os
+from unittest.mock import patch
 
 from mac_messages_mcp.messages import (
     _check_imessage_availability,
@@ -102,9 +103,15 @@ def test_sms_fallback_functionality():
         bool,
     ), "iMessage availability check should return boolean"
 
-    # Test SMS sending function
-    result = _send_message_sms("+15551234567", "test message")
+    # Test SMS sending function. AppleScript is mocked: unmocked, this sends
+    # a real text from whoever runs the suite.
+    with patch(
+        "mac_messages_mcp.messages.run_applescript",
+        return_value="error:mocked",
+    ) as applescript:
+        result = _send_message_sms("+15551234567", "test message")
     assert isinstance(result, str), "SMS send should return string result"
+    applescript.assert_called_once()
 
 
 def test_applescript_escape_order():
