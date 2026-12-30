@@ -320,6 +320,7 @@ this.
 | `tool_check_addressbook`           | Diagnose Contacts/AddressBook database access                                                                       | Read-only                       |
 | `tool_send_message`                | Send one direct or group message through Messages.app, optionally with file attachments; requires human elicitation approval | **Sends a real message**        |
 | `tool_create_contact`              | Create one Contacts.app entry with a phone number                                                                   | **Changes Contacts**            |
+| `tool_mark_conversation`           | Mark one conversation read or unread by driving the Messages window; off unless `--allow-mark-read`                 | **Changes read state**          |
 | `tool_schedule_message`            | Queue a message for later delivery while this server process runs                                                   | **Sends a real message later**  |
 | `tool_list_scheduled_messages`     | List the in-process scheduled-message queue and its status                                                          | Read-only                       |
 | `tool_cancel_scheduled_message`    | Cancel one pending scheduled message                                                                                | Read-only                       |
@@ -362,7 +363,9 @@ pretending:
   attachments can be sent)
 - creating a group chat, adding or removing participants, or attaching files to
   a group chat
-- editing, unsending, deleting, or marking a message read, and saving drafts
+- editing, unsending or deleting a message, and saving drafts
+- marking a single message read (a whole conversation can be marked read or
+  unread, but only through the Messages window: see below)
 - editing or merging an existing Contacts card (`tool_create_contact` creates a
   new one)
 - scheduled sends rely on the server process staying alive; nothing is
@@ -439,8 +442,39 @@ out.
 - Scheduled attachments are validated again when the job is due.
 - Start the server with `--read-only` (or set `MAC_MESSAGES_READ_ONLY=1`) to
   remove `tool_send_message`, `tool_schedule_message`,
-  `tool_list_scheduled_messages`, `tool_cancel_scheduled_message`, and
-  `tool_create_contact`; only read tools remain.
+  `tool_list_scheduled_messages`, `tool_cancel_scheduled_message`,
+  `tool_create_contact`, and `tool_mark_conversation`; only read tools remain.
+
+### Marking conversations read or unread (off by default)
+
+Messages has no scripting command and no Shortcuts action for read state, and
+this server never writes `chat.db`. The one route left is the Messages window
+itself, so `tool_mark_conversation` is an opt-in:
+
+```bash
+mac-messages-mcp --allow-mark-read      # or MAC_MESSAGES_ALLOW_MARK_READ=1
+```
+
+Without the switch the tool is not listed. With it, a call opens the
+conversation using the link formats Messages itself uses
+(`messages://open?addresses=…`, `sms://open?groupid=…`), presses
+**Conversation > Mark as Unread** or **Mark as Read** by name, confirms the
+result against `chat.db`, closes the window and returns focus to the app that
+was in front. Know what you are turning on:
+
+- **Read receipts.** Marking a conversation read tells the sender you read it,
+  if you have read receipts on. That cannot be undone.
+- **It takes the screen for a few seconds.** Messages comes to the front, and
+  its window is closed afterwards so that no conversation stays on screen
+  (a conversation left on screen has its new messages marked read). This suits
+  a Mac that runs the server unattended more than one you are typing on.
+- **Permissions.** The program that runs the server needs **Accessibility**
+  and **Automation** (System Events and Messages) under System Settings >
+  Privacy & Security. Accessibility lets that program control the whole
+  desktop, so grant it only on a machine where you accept that.
+- **A logged-in desktop.** The Mac must be logged in with Messages able to
+  open a window. It relies on the English menu names.
+- `--read-only` always removes the tool.
 
 ## Architecture
 

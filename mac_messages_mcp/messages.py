@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import urllib.parse
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ _APPLESCRIPT_TIMEOUT_SECONDS = 30
 READ_ONLY_ENV = "MAC_MESSAGES_READ_ONLY"
 ATTACHMENT_DIRS_ENV = "MAC_MESSAGES_ATTACHMENT_DIRS"
 ATTACHMENT_PARSING_ENV = "MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING"
+MARK_READ_ENV = "MAC_MESSAGES_ALLOW_MARK_READ"
 
 
 def _env_flag(name: str) -> bool:
@@ -52,6 +54,11 @@ def _env_flag(name: str) -> bool:
 def is_read_only() -> bool:
     """Return True when sending and contact creation are disabled."""
     return _env_flag(READ_ONLY_ENV)
+
+
+def mark_read_allowed() -> bool:
+    """Return True only when marking conversations read/unread was enabled."""
+    return _env_flag(MARK_READ_ENV)
 
 
 def attachment_parsing_allowed() -> bool:
@@ -2095,7 +2102,8 @@ class _MessageScope:
 
 
 # "chat123456789", optionally written as a guid such as "iMessage;+;chat123".
-_CHAT_ID_RE = re.compile(r"^(?:[A-Za-z]+;[-+];)?chat\d+$")
+# "chat123..." for iMessage groups; 32 hex characters for RCS/MMS groups.
+_CHAT_ID_RE = re.compile(r"^(?:[A-Za-z]+;[-+];)?(?:chat\d+|[0-9a-f]{32})$")
 # The service prefix of a one-to-one chat guid, e.g. "SMS;-;+15551234567".
 _GUID_PREFIX_RE = re.compile(r"^[A-Za-z]+;[-+];")
 
@@ -2638,6 +2646,8 @@ _REACTION_ADDED_SQL = "m.associated_message_type BETWEEN 2000 AND 2999"
 _TOLL_FREE_PREFIXES = tuple(
     f"+1{code}" for code in ("800", "833", "844", "855", "866", "877", "888")
 )
+# RCS Business Messaging agents ("name_agent@rbm.goog"): brands, banks, codes.
+_RCS_BUSINESS_SUFFIX = "@rbm.goog"
 _SHORT_CODE_MAX_DIGITS = 6
 _PREVIEW_CHARS = 160
 _LAST_FROM_CHOICES = ("anyone", "me", "them")
@@ -2666,6 +2676,8 @@ def _automated_sender_reason(identifier: str) -> str | None:
         return None
     if ident.lower().startswith(_BUSINESS_CHAT_PREFIX):
         return "business chat"
+    if ident.lower().endswith(_RCS_BUSINESS_SUFFIX):
+        return "business sender"
     if is_email_handle(ident):
         return None
     if any(ch.isalpha() for ch in ident):
@@ -2701,6 +2713,11 @@ def _message_preview(row: dict[str, Any] | None) -> str:
         return "(no text)"
     if _is_attachment_placeholder_body(body):
         return "[attachment]"
+    # Messages stands in one U+FFFC for each attachment in a message's text.
+    stripped = str(body).strip()
+    if stripped and all(ch in "\ufffc\ufffd" or ch.isspace() for ch in stripped):
+        count = stripped.count("\ufffc")
+        return f"[{count} attachments]" if count > 1 else "[attachment]"
     return neutralize_untrusted_text(" ".join(str(body).split()), _PREVIEW_CHARS)
 
 
@@ -3245,6 +3262,435 @@ def wait_for_new_messages(
                 f"(cursor ROWID {since_rowid})."
             )
         time.sleep(min(poll_interval, remaining))
+
+
+# ---------------------------------------------------------------------------
+# Read state: mark a conversation read or unread
+# ---------------------------------------------------------------------------
+# Messages has no scripting command and no Shortcuts action for read state, and
+# chat.db is never written. What is left is the app's own window: open the
+# conversation with the link formats Messages itself uses, then press
+# Conversation > Mark as Unread / Mark as Read by name. That needs
+# Accessibility permission, puts Messages in front for a few seconds, and
+# marking a conversation read can send a read receipt, so the tool exists only
+# when MARK_READ_ENV is set.
+
+_READ_STATE_PHONE_RE = re.compile(r"^\+?\d{3,20}$")
+_READ_STATE_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_READ_STATE_GROUP_ID_RE = re.compile(r"^[A-Za-z0-9]{6,64}$")
+_READ_STATE_SCRIPT_TIMEOUT_SECONDS = 45
+# How long to wait for chat.db to show what Messages just did.
+_READ_STATE_CONFIRM_TRIES = 8
+_READ_STATE_CONFIRM_DELAY_SECONDS = 0.5
+
+# The script starts from a blank new message so that a link Messages cannot
+# resolve leaves that blank window on screen rather than whichever
+# conversation was selected before; the window title changing is the proof
+# that the wanted conversation opened. The Conversation menu names the action
+# that is possible ("Mark as Read" on an unread conversation), which is how
+# the state is read and how the result is checked. The window is closed
+# afterwards: a conversation left on screen has its new messages marked read.
+_READ_STATE_SCRIPT = """
+on currentState()
+	-- Messages renames the item while this runs; a read that lands in the
+	-- middle of that fails and counts as "unknown", and the caller asks again.
+	try
+		tell application "System Events" to tell process "Messages"
+			set conversationMenu to menu 1 of menu bar item "Conversation" of menu bar 1
+			if exists menu item "Mark as Read" of conversationMenu then return "unread"
+			if exists menu item "Mark as Unread" of conversationMenu then
+				if enabled of menu item "Mark as Unread" of conversationMenu then return "read"
+			end if
+		end tell
+	end try
+	return "unknown"
+end currentState
+
+on waitForState(wantedState, tries)
+	repeat tries times
+		if my currentState() is wantedState then return true
+		delay 0.1
+	end repeat
+	return false
+end waitForState
+
+on pressConversationItem(itemName)
+	-- If the item is gone the state already changed; the check after decides.
+	try
+		tell application "System Events" to tell process "Messages"
+			click menu item itemName of menu 1 of menu bar item "Conversation" of menu bar 1
+		end tell
+	end try
+end pressConversationItem
+
+on tidyUp(frontBefore)
+	try
+		tell application "System Events" to tell process "Messages"
+			if (count of windows) > 0 then click menu item "Close" of menu 1 of menu bar item "File" of menu bar 1
+		end tell
+	end try
+	try
+		if frontBefore is not "" and frontBefore is not "Messages" then
+			tell application "System Events" to set frontmost of (first application process whose name is frontBefore) to true
+		end if
+	end try
+end tidyUp
+
+on run
+	set theLink to "@@LINK@@"
+	set wanted to "@@STATE@@"
+	set frontBefore to ""
+	try
+		with timeout of 30 seconds
+			tell application "System Events"
+				try
+					set frontBefore to name of first application process whose frontmost is true
+				end try
+			end tell
+			tell application "Messages" to activate
+			set blankTitle to ""
+			tell application "System Events" to tell process "Messages"
+				-- Messages may only just have been launched.
+				repeat 80 times
+					if exists menu bar item "File" of menu bar 1 then exit repeat
+					delay 0.1
+				end repeat
+				click menu item "New Message" of menu 1 of menu bar item "File" of menu bar 1
+				repeat 40 times
+					if (count of windows) > 0 then exit repeat
+					delay 0.1
+				end repeat
+				if (count of windows) is 0 then
+					my tidyUp(frontBefore)
+					return "error|no-window|"
+				end if
+				delay 0.3
+				set blankTitle to name of window 1
+				if blankTitle is missing value then set blankTitle to ""
+			end tell
+			open location theLink
+			set shownTitle to ""
+			set opened to false
+			tell application "System Events" to tell process "Messages"
+				repeat 40 times
+					delay 0.1
+					if (count of windows) > 0 then
+						set shownTitle to name of window 1
+						if shownTitle is missing value then set shownTitle to ""
+						if shownTitle is not "" and shownTitle is not blankTitle then
+							set opened to true
+							exit repeat
+						end if
+					end if
+				end repeat
+			end tell
+			if not opened then
+				my tidyUp(frontBefore)
+				return "error|not-opened|"
+			end if
+			-- Showing a conversation marks it read; let that settle before acting.
+			delay 1.0
+			set startState to "unknown"
+			repeat 30 times
+				set startState to my currentState()
+				if startState is not "unknown" then exit repeat
+				delay 0.1
+			end repeat
+			set outcome to ""
+			if startState is "unknown" then
+				set outcome to "no-menu"
+			else if wanted is "unread" then
+				if startState is "unread" then
+					set outcome to "already"
+				else
+					my pressConversationItem("Mark as Unread")
+					if my waitForState("unread", 30) then
+						set outcome to "changed"
+					else
+						set outcome to "no-effect"
+					end if
+				end if
+			else
+				if startState is "unread" then my pressConversationItem("Mark as Read")
+				if my waitForState("read", 30) then
+					set outcome to "changed"
+				else
+					set outcome to "no-effect"
+				end if
+			end if
+			my tidyUp(frontBefore)
+			if outcome is "no-menu" then return "error|no-menu|" & shownTitle
+			return "ok|" & outcome & "|" & shownTitle
+		end timeout
+	on error errorText number errorNumber
+		my tidyUp(frontBefore)
+		return "error|script|" & errorNumber & ": " & errorText
+	end try
+end run
+"""
+
+
+def _conversation_link(identifier: str | None, is_group: bool) -> str | None:
+    """Return the Messages link that opens one conversation, or None.
+
+    Only identifiers made of characters that are safe in a URL and in an
+    AppleScript string are accepted, so nothing read from the database is
+    interpolated unchecked. Business chats and other unusual identifiers have
+    no known link and are refused.
+    """
+    ident = str(identifier or "").strip()
+    if is_group:
+        if _READ_STATE_GROUP_ID_RE.match(ident):
+            return f"sms://open?groupid={ident}"
+        return None
+    if _READ_STATE_PHONE_RE.match(ident) or _READ_STATE_EMAIL_RE.match(ident):
+        return "messages://open?addresses=" + urllib.parse.quote(ident, safe="@.")
+    return None
+
+
+def _read_state_chats(chat_row_ids: Sequence[int], state: str) -> list[dict[str, Any]]:
+    """Chat rows of one conversation, the one to open first.
+
+    One person can have several chat rows (phone and email, iMessage and SMS).
+    To mark read, a row that holds unread messages comes first; to mark
+    unread, a row that has incoming messages at all. Ties go to the row used
+    most recently.
+    """
+    placeholders = ", ".join("?" for _ in chat_row_ids)
+    inbound = (
+        "SELECT COUNT(*) FROM chat_message_join cmj "
+        "JOIN message m ON m.ROWID = cmj.message_id "
+        "WHERE cmj.chat_id = c.ROWID AND m.is_from_me = 0"
+    )
+    rows = query_messages_db(
+        f"""
+        SELECT
+            c.ROWID AS chat_row_id,
+            c.chat_identifier AS chat_identifier,
+            c.style AS style,
+            (
+                SELECT MAX(m.date)
+                FROM chat_message_join cmj
+                JOIN message m ON m.ROWID = cmj.message_id
+                WHERE cmj.chat_id = c.ROWID
+            ) AS last_date,
+            ({inbound}) AS inbound_count,
+            ({inbound} AND m.is_read = 0) AS unread_count
+        FROM chat c
+        WHERE c.ROWID IN ({placeholders})
+        """,
+        tuple(chat_row_ids),
+    )
+    if not rows or "error" in rows[0]:
+        return []
+    relevant = "unread_count" if state == "read" else "inbound_count"
+    return sorted(
+        rows,
+        key=lambda row: (
+            bool(_int_or_none(row.get(relevant))),
+            _int_or_none(row.get("last_date")) or 0,
+        ),
+        reverse=True,
+    )
+
+
+def _unread_count_in_chats(chat_row_ids: Sequence[int]) -> int | None:
+    """Unread inbound messages across one conversation's chats (None on error)."""
+    placeholders = ", ".join("?" for _ in chat_row_ids)
+    rows = query_messages_db(
+        f"""
+        SELECT COUNT(*) AS unread
+        FROM message m
+        JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+        WHERE cmj.chat_id IN ({placeholders})
+          AND m.is_from_me = 0
+          AND m.is_read = 0
+        """,
+        tuple(chat_row_ids),
+    )
+    if not rows or "error" in rows[0]:
+        return None
+    return _int_or_none(rows[0].get("unread")) or 0
+
+
+def _drive_read_state(link: str, state: str) -> tuple[str, str, str]:
+    """Run the Messages window script. Returns (status, detail, window title)."""
+    script = _READ_STATE_SCRIPT.replace("@@LINK@@", escape_applescript(link)).replace(
+        "@@STATE@@",
+        "unread" if state == "unread" else "read",
+    )
+    raw = run_applescript(script, timeout=_READ_STATE_SCRIPT_TIMEOUT_SECONDS)
+    if raw.startswith("Error:"):
+        return "error", "script|" + raw[len("Error:") :].strip(), ""
+    status, _, rest = raw.partition("|")
+    detail, _, title = rest.partition("|")
+    if status == "error" and detail == "script":
+        return "error", "script|" + title, ""
+    if status not in {"ok", "error"}:
+        return "error", "script|unexpected reply from the Messages script", ""
+    return status, detail, title
+
+
+def _read_state_failure(detail: str) -> str:
+    """Turn a script failure into what the person has to do about it."""
+    kind, _, text = detail.partition("|")
+    lowered = text.lower()
+    nothing = "Nothing was changed."
+    if kind == "not-opened":
+        return (
+            "Error: Messages did not open this conversation from its link, so "
+            f"its read state was left alone. {nothing}"
+        )
+    if kind == "no-window":
+        return (
+            "Error: Messages did not open a window (is the Mac logged in and "
+            f"unlocked?). {nothing}"
+        )
+    if kind == "no-menu":
+        return (
+            "Error: Messages showed the conversation but its Conversation menu "
+            "offered neither Mark as Unread nor Mark as Read. This relies on "
+            f"the English menu names. {nothing}"
+        )
+    if "assistive" in lowered or "-25211" in text or "-1719" in text:
+        return (
+            "Error: macOS blocked control of the Messages window. Allow the "
+            "app or program that runs this server under System Settings > "
+            f"Privacy & Security > Accessibility, then try again. {nothing}"
+        )
+    if "not authorized" in lowered or "-1743" in text:
+        return (
+            "Error: macOS blocked the automation. Allow the app or program "
+            "that runs this server to control System Events and Messages "
+            "under System Settings > Privacy & Security > Automation, then "
+            f"try again. {nothing}"
+        )
+    if "-1728" in text or "can’t get menu" in lowered or "can't get menu" in lowered:
+        return (
+            "Error: Messages' menus were not as expected. This relies on the "
+            "English menu names File > New Message and Conversation > Mark as "
+            "Unread / Mark as Read. The read state may not have changed."
+        )
+    if "timed out" in lowered:
+        return (
+            "Error: Messages did not respond in time (a macOS permission "
+            "prompt may be waiting on screen). The read state may not have "
+            "changed."
+        )
+    shown = neutralize_untrusted_text(text, max_chars=200)
+    return f"Error: could not change the read state: {shown}"
+
+
+def _confirmed_unread_count(
+    chat_row_ids: Sequence[int],
+    state: str,
+) -> int | None:
+    """Unread count once chat.db shows the wanted state, else the last seen."""
+    count: int | None = None
+    for attempt in range(_READ_STATE_CONFIRM_TRIES):
+        count = _unread_count_in_chats(chat_row_ids)
+        if count is None:
+            return None
+        if (state == "read" and count == 0) or (state == "unread" and count > 0):
+            return count
+        if attempt + 1 < _READ_STATE_CONFIRM_TRIES:
+            time.sleep(_READ_STATE_CONFIRM_DELAY_SECONDS)
+    return count
+
+
+def set_conversation_read_state(
+    state: str,
+    contact: str | None = None,
+    chat_id: str | None = None,
+) -> str:
+    """Mark one conversation read or unread through the Messages window.
+
+    Off unless ``MARK_READ_ENV`` is set, and always off in read-only mode.
+    The conversation is named the same way as for reading: a contact name,
+    phone number or email for a one-to-one conversation, or a chat ID. The
+    result is checked against chat.db, which this never writes.
+    """
+    if is_read_only():
+        return "Error: read-only mode is on; the read state was left alone."
+    if not mark_read_allowed():
+        return (
+            "Error: marking conversations read or unread is switched off. "
+            "Start the server with --allow-mark-read, or set "
+            f"{MARK_READ_ENV}=1, to turn it on."
+        )
+    wanted = str(state or "").strip().lower()
+    if wanted not in {"read", "unread"}:
+        return 'Error: state must be "read" or "unread".'
+    if not (contact and str(contact).strip()) and not (
+        chat_id and str(chat_id).strip()
+    ):
+        return "Error: name the conversation with contact or chat_id."
+
+    scope = _resolve_message_scope(contact, chat_id)
+    if scope.error:
+        return scope.error
+    label = neutralize_untrusted_text(
+        str(scope.chat_display_name or contact or chat_id),
+        max_chars=120,
+    )
+    if not scope.chat_row_ids:
+        return f"Error: no conversation found for '{label}'. Nothing was changed."
+
+    link = None
+    for chat in _read_state_chats(scope.chat_row_ids, wanted):
+        link = _conversation_link(
+            chat.get("chat_identifier"),
+            _int_or_none(chat.get("style")) == _GROUP_CHAT_STYLE,
+        )
+        if link:
+            break
+    if not link:
+        return (
+            f"Error: Messages has no link that opens the conversation '{label}' "
+            "(business chats cannot be opened this way). Nothing was changed."
+        )
+
+    before = _unread_count_in_chats(scope.chat_row_ids)
+    notes = f" {scope.note}" if scope.note else ""
+    if wanted == "read" and before == 0:
+        return f"'{label}' has no unread messages; nothing to do.{notes}"
+    if wanted == "unread" and before:
+        return f"'{label}' is already unread ({before} unread); nothing to do.{notes}"
+
+    status, detail, title = _drive_read_state(link, wanted)
+    if status != "ok":
+        return _read_state_failure(detail if "|" in detail else f"{detail}|")
+    shown = neutralize_untrusted_text(title, max_chars=120)
+    after = _confirmed_unread_count(scope.chat_row_ids, wanted)
+
+    if wanted == "unread":
+        if detail == "no-effect":
+            return (
+                f"Messages did not mark '{label}' unread. A conversation with "
+                f"no incoming messages cannot be unread.{notes}"
+            )
+        if after:
+            return (
+                f"Marked '{label}' unread (Messages showed \"{shown}\"; the "
+                f"database now lists {after} unread).{notes}"
+            )
+        return (
+            f"Messages accepted Mark as Unread for '{label}' (it showed "
+            f'"{shown}"), but the database does not show it as unread yet.{notes}'
+        )
+
+    was = f"{before} unread before" if before else "unread count unknown before"
+    if detail == "no-effect" or (after is not None and after > 0):
+        still = f"{after} unread" if after else "it still shows as unread"
+        return (
+            f"Messages showed '{label}' (as \"{shown}\") but it is not marked "
+            f"read: {still}.{notes}"
+        )
+    return (
+        f"Marked '{label}' read ({was}; Messages showed \"{shown}\"). If read "
+        f"receipts are on for this conversation, the sender now sees it as "
+        f"read.{notes}"
+    )
 
 
 # Maximum number of messages returned by a single fuzzy search query.

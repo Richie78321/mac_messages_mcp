@@ -52,6 +52,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counted. The first line reports the newest message in the database.
 - `tool_get_recent_messages` and `tool_fuzzy_search_messages` gained
   `include_group_chats`, and a `find_unanswered_messages` prompt was added.
+- `tool_mark_conversation` marks one conversation read or unread. Messages has
+  no command for it and `chat.db` is never written, so the server opens the
+  conversation in the Messages window, uses the Conversation menu, confirms
+  the result against the database and closes the window again. It is off
+  unless the server is started with `--allow-mark-read` (or
+  `MAC_MESSAGES_ALLOW_MARK_READ=1`), needs Accessibility permission, and
+  marking a conversation read can send a read receipt.
 
 ### Changed
 - Reading or searching by `contact` now returns the one-to-one conversation
@@ -74,9 +81,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Attachment paths are validated and resolved before any part of a message is
   sent, so a bad path cannot leave a partial send behind.
 - Messages.app automation exposes no API for sending tapbacks, message effects,
-  or subjects; creating or editing a group chat; editing, unsending, deleting,
-  or marking a message read; or saving drafts. The server refuses those requests
-  rather than faking them.
+  or subjects; creating or editing a group chat; editing, unsending or deleting
+  a message; or saving drafts. The server refuses those requests rather than
+  faking them.
 
 ### Fixed
 - Replies the user sent could be missing when reading a conversation by
@@ -84,6 +91,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tool_list_conversations` labelled every one-to-one chat `[business]`:
   `chat.style` 45 is an ordinary direct chat. Business chats are now
   recognised by their `urn:biz:` identifier.
+- RCS business senders (`…@rbm.goog`) are counted as automated in
+  `tool_list_conversations`, a message that is only attachments previews as
+  `[attachment]` or `[N attachments]`, and the 32-character chat IDs of RCS
+  and MMS groups are accepted wherever a chat ID is.
 - `tests/test_integration.py` sent a real SMS to a placeholder number on every
   run of the test suite. The send is now mocked, and `tests/conftest.py`
   fails any test that reaches real AppleScript or the real Messages and

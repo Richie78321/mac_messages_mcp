@@ -46,13 +46,15 @@ data before assuming a lookup result of "no messages" is real:
 | Send one message now | `tool_send_message` |
 | Queue a message for later | `tool_schedule_message`, `tool_list_scheduled_messages`, `tool_cancel_scheduled_message` |
 | Create one Contacts entry | `tool_create_contact` |
+| Mark one conversation read or unread (only when the server has it switched on) | `tool_mark_conversation` |
 
 Read-only: `tool_get_recent_messages`, `tool_fuzzy_search_messages`,
 `tool_list_conversations`, `tool_wait_for_new_messages`, `tool_find_contact`,
 `tool_get_chats`, `tool_search_attachments`, `tool_search_attachment_contents`,
 `tool_get_attachment`, the three checks, and `tool_list_scheduled_messages`.
 `tool_send_message` and `tool_schedule_message` send real messages;
-`tool_create_contact` changes Contacts.
+`tool_create_contact` changes Contacts; `tool_mark_conversation` changes
+read state and may send a read receipt.
 
 The server also exposes four prompts that script read-only flows:
 `triage_unread_messages`, `find_unanswered_messages`,
@@ -229,12 +231,37 @@ never merges with an existing card, so calling it twice for the same person
 duplicates them; look the person up with `tool_find_contact` first, and confirm
 with the user before writing to Contacts.
 
+## Marking a conversation read or unread
+
+`tool_mark_conversation(state, contact=None, chat_id=None)` sets one
+conversation to `"read"` or `"unread"`. It is listed only when the server was
+started with `--allow-mark-read` or `MAC_MESSAGES_ALLOW_MARK_READ=1`; if it is
+not in the tool list, the feature is off and there is no other way to change
+read state.
+
+- Name the conversation as for a read: a contact name, phone number or email
+  for a one-to-one conversation, or the chat ID from `tool_list_conversations`
+  (needed for groups). One conversation per call.
+- Marking a conversation read can send a read receipt to the other person,
+  which cannot be withdrawn. Do it only when the user asks or has said the
+  conversation is dealt with; reading messages with the other tools never
+  changes read state.
+- Marking unread is how to flag something to come back to. A conversation with
+  no incoming messages cannot be unread, and the result says so.
+- Messages has no command for this, so the server opens the conversation in
+  the Messages window, uses the Conversation menu, checks the Messages
+  database, then closes the window and hands focus back. It takes a few
+  seconds and shows on screen.
+- Trust the result text: it says what Messages showed and whether the database
+  confirms the change, and when nothing was changed. An error naming
+  Accessibility or Automation means a macOS permission the user has to grant.
+
 ## Read-only mode
 
 Starting the server with `--read-only` or `MAC_MESSAGES_READ_ONLY=1` removes
 `tool_send_message`, `tool_schedule_message`, `tool_list_scheduled_messages`,
-`tool_cancel_scheduled_message`, and `tool_create_contact`; only read tools are
-exposed. In-process PDF/OCR/HEIC decoding is off by default; setting
+`tool_cancel_scheduled_message`, `tool_create_contact`, and
+`tool_mark_conversation`; only read tools are exposed. In-process PDF/OCR/HEIC decoding is off by default; setting
 `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` opts into native decoders on
 attacker-sent files.
 

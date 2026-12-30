@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from mac_messages_mcp.content import search_attachment_contents
 from mac_messages_mcp.messages import (
+    MARK_READ_ENV,
     READ_ONLY_ENV,
     _check_imessage_availability,
     _format_phone_for_messages,
@@ -28,9 +29,11 @@ from mac_messages_mcp.messages import (
     get_recent_messages,
     is_read_only,
     list_conversations,
+    mark_read_allowed,
     query_messages_db,
     search_attachments,
     send_message,
+    set_conversation_read_state,
     set_recent_contact_matches,
     wait_for_new_messages,
 )
@@ -96,6 +99,31 @@ WRITE_TOOL_NAMES = (
     "tool_create_contact",
 )
 _read_only_tools_removed = False
+# Marking a conversation read or unread drives the Messages window, so the
+# tool is offered only when it was switched on, and never in read-only mode.
+MARK_READ_TOOL_NAME = "tool_mark_conversation"
+_mark_read_tool_registered = True  # the decorator below registers it
+
+
+def _sync_mark_read_tool() -> None:
+    """Offer the read-state tool only when it is enabled and writes are allowed."""
+    global _mark_read_tool_registered
+    wanted = mark_read_allowed() and not is_read_only()
+    if wanted and not _mark_read_tool_registered:
+        mcp.add_tool(getattr(sys.modules[__name__], MARK_READ_TOOL_NAME))
+        _mark_read_tool_registered = True
+    elif not wanted and _mark_read_tool_registered:
+        mcp.remove_tool(MARK_READ_TOOL_NAME)
+        _mark_read_tool_registered = False
+
+
+def configure_mark_read(enabled: bool = True) -> None:
+    """Switch marking conversations read/unread on or off and sync the tool."""
+    if enabled:
+        os.environ[MARK_READ_ENV] = "1"
+    else:
+        os.environ.pop(MARK_READ_ENV, None)
+    _sync_mark_read_tool()
 
 
 def configure_read_only(enabled: bool = True) -> None:
@@ -113,6 +141,7 @@ def configure_read_only(enabled: bool = True) -> None:
         for name in WRITE_TOOL_NAMES:
             mcp.add_tool(getattr(sys.modules[__name__], name))
         _read_only_tools_removed = False
+    _sync_mark_read_tool()
 
 
 @mcp.tool()
@@ -1058,6 +1087,62 @@ def tool_search_attachment_contents(
 
 @mcp.tool()
 @bound_untrusted_output
+def tool_mark_conversation(
+    state: Annotated[
+        Literal["read", "unread"],
+        Field(description='"read" or "unread": the state to give the conversation.'),
+    ],
+    contact: Annotated[
+        str | None,
+        Field(
+            description=(
+                "The one-to-one conversation to mark: a contact name, phone "
+                "number or email address. Use this or chat_id, not both."
+            ),
+        ),
+    ] = None,
+    chat_id: Annotated[
+        str | None,
+        Field(
+            description=(
+                "The conversation to mark, by the chat ID that "
+                "tool_list_conversations shows. Needed for group chats."
+            ),
+        ),
+    ] = None,
+) -> str:
+    """Mark one conversation read or unread in Messages.
+
+    This changes state: it clears or sets the unread badge, on this Mac and,
+    with Messages in iCloud, on the user's other devices. Marking a
+    conversation read can send a read receipt to the other person if the user
+    has read receipts on, and that cannot be taken back; marking it unread
+    afterwards does not withdraw it. Use it only when the user asks, or has
+    said a conversation is dealt with.
+
+    Messages offers no command for this, so the server opens the conversation
+    in the Messages window, uses its Conversation menu, checks the result
+    against the Messages database, closes the window and hands focus back.
+    That takes a few seconds, shows on screen, needs the Mac logged in, and
+    needs Accessibility and Automation permission for whatever runs this
+    server. One conversation per call. Only available when the server was
+    started with --allow-mark-read (or MAC_MESSAGES_ALLOW_MARK_READ=1), and
+    never in read-only mode. Returns a plain-text result that says what
+    Messages showed and whether the database confirms it. Reading messages
+    with the other tools never changes their read state.
+    """
+    logger.info("Marking a conversation %s", state)
+    try:
+        return set_conversation_read_state(
+            state=state, contact=contact, chat_id=chat_id
+        )
+    except Exception as e:
+        logger.exception("Error changing read state")
+        return f"Error changing read state: {e!s}"
+
+
+@mcp.tool()
+@bound_untrusted_output
 def tool_create_contact(
     name: Annotated[
         str,
@@ -1324,6 +1409,7 @@ def get_contact_messages_resource(contact: str, hours: int = 24) -> str:
 
 if is_read_only():
     configure_read_only(True)
+_sync_mark_read_tool()
 
 
 def run_server(argv: Sequence[str] | None = None) -> None:
@@ -1340,7 +1426,18 @@ def run_server(argv: Sequence[str] | None = None) -> None:
         action="store_true",
         help="Do not expose send, schedule, or contact-creation tools.",
     )
+    parser.add_argument(
+        "--allow-mark-read",
+        action="store_true",
+        help=(
+            "Expose tool_mark_conversation, which marks a conversation read or "
+            "unread by driving the Messages window (needs Accessibility "
+            f"permission). Same as {MARK_READ_ENV}=1. Off by default."
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.allow_mark_read:
+        configure_mark_read(True)
     if args.read_only or is_read_only():
         configure_read_only(True)
     try:
