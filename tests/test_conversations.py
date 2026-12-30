@@ -52,7 +52,8 @@ CREATE TABLE message (
     is_read INTEGER DEFAULT 1, is_sent INTEGER, is_delivered INTEGER,
     service TEXT, cache_roomnames TEXT, associated_message_type INTEGER DEFAULT 0,
     associated_message_guid TEXT, thread_originator_guid TEXT,
-    error INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0
+    error INTEGER DEFAULT 0, item_type INTEGER DEFAULT 0,
+    is_finished INTEGER DEFAULT 1, is_system_message INTEGER DEFAULT 0
 );
 CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
 CREATE TABLE attachment (
@@ -498,6 +499,34 @@ def test_unread_only(chat_db):
     assert ". Alice Smith [direct]" in text
     assert f". {STRANGER} [direct]" in text
     assert "Bob Jones" not in text
+
+
+@pytest.mark.parametrize(
+    "not_a_message",
+    ["item_type = 1", "is_finished = 0", "is_system_message = 1"],
+)
+def test_unread_counts_only_what_messages_counts(chat_db, not_a_message):
+    # Messages leaves these rows out of its own unread count, so a conversation
+    # whose only is_read = 0 rows are of this kind shows as read there.
+    conn = sqlite3.connect(messages.get_messages_db_path())
+    conn.execute("UPDATE message SET is_read = 1")
+    conn.execute(
+        f"UPDATE message SET is_read = 0, {not_a_message} WHERE guid = 'guid-a6'"
+    )
+    conn.execute("UPDATE message SET is_read = 0 WHERE guid = 'guid-k1'")
+    conn.commit()
+    conn.close()
+
+    listed = "\n".join(_conversations(unread_only=True))
+    assert f". {STRANGER} [direct]" in listed
+    assert "Alice Smith" not in listed
+
+    alice = "\n".join(_entry(_conversations(), "Alice Smith"))
+    assert "message(s), 0 unread" in alice
+
+    unread = "\n".join(_read(unread_only=True))
+    assert "plumber" in unread
+    assert "thank you!" not in unread
 
 
 def test_paging_covers_every_conversation_exactly_once(chat_db):

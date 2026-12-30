@@ -2472,7 +2472,7 @@ def get_recent_messages(
         params.extend(scope_params)
 
     if unread_only:
-        where_clauses.append("m.is_from_me = 0 AND m.is_read = 0")
+        where_clauses.append(_UNREAD_MESSAGE_SQL)
 
     if since_rowid is not None:
         where_clauses.append("m.ROWID > ?")
@@ -2631,6 +2631,15 @@ _REAL_MESSAGE_SQL = (
     "(IFNULL(m.associated_message_type, 0) NOT BETWEEN 2000 AND 3999 "
     "AND IFNULL(m.item_type, 0) = 0)"
 )
+# What Messages itself counts as unread: these are the conditions of its own
+# unread queries. Incoming rows it leaves out (system rows, unfinished and
+# system messages) can sit at is_read = 0 in a conversation that shows as read.
+_UNREAD_MESSAGE_SQL = (
+    "(m.is_from_me = 0 AND m.is_read = 0 "
+    "AND IFNULL(m.item_type, 0) = 0 "
+    "AND IFNULL(m.is_finished, 1) = 1 "
+    "AND IFNULL(m.is_system_message, 0) = 0)"
+)
 # How a tapback reads in "you ___ their last message".
 _REACTION_VERBS: dict[int, str] = {
     2000: "loved",
@@ -2748,8 +2757,7 @@ def _load_conversations() -> tuple[list[dict[str, Any]] | None, str | None]:
         SELECT
             cmj.chat_id AS chat_row_id,
             COUNT(*) AS message_count,
-            SUM(CASE WHEN m.is_from_me = 0 AND m.is_read = 0 THEN 1 ELSE 0 END)
-                AS unread_count,
+            SUM(CASE WHEN {_UNREAD_MESSAGE_SQL} THEN 1 ELSE 0 END) AS unread_count,
             MAX(m.date) AS last_any,
             MAX(CASE WHEN {_REAL_MESSAGE_SQL} THEN m.date END) AS last_real,
             MAX(CASE WHEN {_REAL_MESSAGE_SQL} AND m.is_from_me = 1 THEN m.date END)
@@ -3457,10 +3465,10 @@ def _read_state_chats(chat_row_ids: Sequence[int], state: str) -> list[dict[str,
     most recently.
     """
     placeholders = ", ".join("?" for _ in chat_row_ids)
-    inbound = (
+    in_chat = (
         "SELECT COUNT(*) FROM chat_message_join cmj "
         "JOIN message m ON m.ROWID = cmj.message_id "
-        "WHERE cmj.chat_id = c.ROWID AND m.is_from_me = 0"
+        "WHERE cmj.chat_id = c.ROWID AND "
     )
     rows = query_messages_db(
         f"""
@@ -3474,8 +3482,8 @@ def _read_state_chats(chat_row_ids: Sequence[int], state: str) -> list[dict[str,
                 JOIN message m ON m.ROWID = cmj.message_id
                 WHERE cmj.chat_id = c.ROWID
             ) AS last_date,
-            ({inbound}) AS inbound_count,
-            ({inbound} AND m.is_read = 0) AS unread_count
+            ({in_chat} m.is_from_me = 0) AS inbound_count,
+            ({in_chat} {_UNREAD_MESSAGE_SQL}) AS unread_count
         FROM chat c
         WHERE c.ROWID IN ({placeholders})
         """,
@@ -3503,8 +3511,7 @@ def _unread_count_in_chats(chat_row_ids: Sequence[int]) -> int | None:
         FROM message m
         JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
         WHERE cmj.chat_id IN ({placeholders})
-          AND m.is_from_me = 0
-          AND m.is_read = 0
+          AND {_UNREAD_MESSAGE_SQL}
         """,
         tuple(chat_row_ids),
     )

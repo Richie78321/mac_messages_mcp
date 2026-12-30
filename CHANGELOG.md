@@ -95,6 +95,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tool_list_conversations`, a message that is only attachments previews as
   `[attachment]` or `[N attachments]`, and the 32-character chat IDs of RCS
   and MMS groups are accepted wherever a chat ID is.
+- Unread counts and `unread_only` follow the rule Messages itself uses: an
+  incoming, finished, ordinary message that is not marked read. Other rows
+  left at `is_read = 0` made conversations that Messages shows as read look
+  unread.
 - `tests/test_integration.py` sent a real SMS to a placeholder number on every
   run of the test suite. The send is now mocked, and `tests/conftest.py`
   fails any test that reaches real AppleScript or the real Messages and
