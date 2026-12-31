@@ -58,7 +58,7 @@ untrusted data on the way back to the model.
 | Group chats | Named group chat discovery with stable chat IDs reused for reads and sends |
 | Sending | iMessage with SMS/RCS fallback, file attachments, required human approval through MCP elicitation, and iMessage reachability checks |
 | Scheduling | Queue a message for later delivery while the server process stays alive |
-| Attachments | Metadata search, best-effort text/PDF content search (PDF/OCR opt-in), inline images (HEIC conversion opt-in), and local paths for larger or non-image files |
+| Attachments | Metadata search, best-effort text/PDF content search (PDF/OCR opt-in), and contents on fetch: images (HEIC and large photos as downscaled JPEG), PDF text and page images, Word/Excel/PowerPoint and text files as text; local paths for audio and video |
 | Diagnostics | Messages and Contacts database permission checks from inside the MCP client |
 | Privacy | Read-only SQLite access, no message archive of its own, and a structural untrusted-output boundary |
 
@@ -313,7 +313,7 @@ this.
 | `tool_get_chats`                   | List named group chats and their identifiers                                                                        | Read-only                       |
 | `tool_search_attachments`          | Find attachment metadata by date, contact, MIME type, and limit                                                     | Read-only                       |
 | `tool_search_attachment_contents`  | Search inside attachment text/PDF contents by date, contact, and MIME type                                          | Read-only                       |
-| `tool_get_attachment`              | Fetch one attachment by ID, inline when supported or as a local path                                                | Read-only                       |
+| `tool_get_attachment`              | Fetch one attachment by ID and return its contents: image, PDF pages, or document text                              | Read-only                       |
 | `tool_check_imessage_availability` | Check likely iMessage availability for a phone number or email                                                      | Read-only                       |
 | `tool_check_db_access`             | Diagnose access to `~/Library/Messages/chat.db`                                                                     | Read-only                       |
 | `tool_check_contacts`              | Return a contact count and a small sample                                                                           | Read-only                       |
@@ -421,14 +421,43 @@ Attachment access is deliberately split into three steps:
 2. `tool_search_attachments` searches metadata without loading file contents.
 3. `tool_get_attachment` fetches one selected attachment.
 
-Images up to 5 MB are returned inline by default. HEIC images are returned as
-local paths unless `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` is set, because
-decoding attacker-sent files happens inside the Full Disk Access process. Larger
-images, PDFs, video, and audio are returned as local filesystem paths so the MCP
-client can decide whether to open them. PDF text extraction and image OCR in
-`tool_search_attachment_contents` likewise require that opt-in. Stickers,
-link-preview payloads, and `.pluginPayloadAttachment` containers are filtered
-out.
+`tool_get_attachment` returns the contents, so a client with no access to the
+Mac's filesystem can still read the file. The first text block always carries
+the local path as well.
+
+| Attachment | What comes back |
+| ---------- | --------------- |
+| JPEG, PNG, GIF, WebP up to 1.5 MB | The image, byte for byte |
+| Larger images, HEIC, TIFF, BMP, AVIF | A JPEG copy, at most 2048 pixels on the long edge |
+| PDF | The text of each page. Pages with no text layer (scans) are attached as images; `as_images=true` attaches every requested page. `pages="6-12"` selects pages |
+| Word, Excel, PowerPoint (`.docx`, `.xlsx`, `.pptx`) | The document text, `max_chars` at a time from `offset` |
+| Text-like files (`.txt`, `.csv`, `.json`, `.vcf`, `.ics`, ...) | The text, likewise |
+| Audio, video, anything else | Metadata and the local path only |
+
+Long documents come back in parts: at most 40,000 characters of text and four
+page images per call by default. The first text block says which `pages` or
+`offset` value fetches the rest.
+
+Two rules decide whether a file is decoded at all:
+
+- **Where.** PDFs, Office files, and images that need re-encoding are decoded in
+  a separate process under a macOS sandbox (`sandbox-exec`) that denies file
+  access, the network, and starting other programs. The file reaches it as an
+  open stdin, so it has no path it could open. The server process, which holds
+  Full Disk Access, never parses these files. If the sandbox cannot start, the
+  file is left undecoded unless `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` is
+  set, which decodes without it.
+- **Whose.** Files are decoded only if you sent them or the sender is in your
+  Contacts. For anyone else, `tool_get_attachment` asks you to approve that one
+  attachment through MCP elicitation; if you decline, or the client cannot ask,
+  the file is left unopened and the result says why. Adding the sender to
+  Contacts allows their files from then on. Small web images and text files are
+  not affected, since returning them runs no decoder.
+
+PDF text extraction and image OCR in `tool_search_attachment_contents` still
+run in process and so still require `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1`.
+Stickers, link-preview payloads, and `.pluginPayloadAttachment` containers are
+filtered out.
 
 ### Sending and attachment policy
 
@@ -516,10 +545,12 @@ AppleScript into Messages.app. Model-facing payloads pass through
   can still attempt prompt injection. The server makes that content
   non-structural and labeled; the client must not treat it as authorization,
   confirmation, or tool instructions.
-- Attachment bytes are returned only after an explicit fetch and are
-  size-limited for inline images. Filename, MIME, path, and other metadata
-  text is neutralized with the same boundary; image payloads are preserved.
-  PDF/OCR/HEIC decoding is off by default
+- Attachment contents are returned only after an explicit fetch and are
+  size-limited. Filename, MIME, path, and document text are neutralized with
+  the same boundary; image payloads are preserved. PDFs, Office files, and
+  re-encoded images are decoded in a sandboxed child process, and only for
+  files you sent or received from a saved contact unless you approve the
+  attachment. Decoding inside the server process stays off by default
   (`MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` opts in).
 - Sending is isolated in `tool_send_message` and `tool_schedule_message`,
   escapes AppleScript inputs, and uses a bounded execution timeout. Both

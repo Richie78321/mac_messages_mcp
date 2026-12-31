@@ -32,6 +32,7 @@ dependencies = [
     "python-Levenshtein>=0.23.0", # Optional but recommended for performance
     "pillow>=10.0.0", # Image format handling for tool_get_attachment
     "pillow-heif>=0.13.0", # HEIC support so iPhone photos can be returned inline
+    "pypdfium2>=4.30.0", # PDF text and page rendering, run in the sandboxed decoder
 ]
 
 [project.urls]

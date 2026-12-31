@@ -79,7 +79,7 @@
     },
     {
       "name": "tool_get_attachment",
-      "description": "Read-only attachment fetch by database ID, returning inline images when small enough or a local path otherwise."
+      "description": "Read-only attachment fetch by database ID, returning its contents: images, PDF page text and page images, and Office or text document text. Audio and video return a local path."
     }
   ],
   "compatibility": {

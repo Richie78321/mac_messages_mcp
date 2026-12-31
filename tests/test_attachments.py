@@ -252,7 +252,7 @@ def test_missing_on_disk_returns_path_with_warning(mock_query, tmp_path):
 
 
 @patch("mac_messages_mcp.messages.query_messages_db")
-def test_pdf_returns_path_metadata_text(mock_query):
+def test_pdf_from_unknown_sender_keeps_path_and_is_not_decoded(mock_query):
     with tempfile.TemporaryDirectory() as tmp:
         attachment = Path(tmp) / "letter.pdf"
         attachment.write_bytes(b"%PDF-1.4\n")
@@ -265,17 +265,20 @@ def test_pdf_returns_path_metadata_text(mock_query):
                 uti="com.adobe.pdf",
             ),
         ]
-        result = get_attachment(42)
-    # PDF → string (path metadata), not an Image
+        with patch("mac_messages_mcp.decoder.decode") as decode:
+            result = get_attachment(42)
+    # The row names no saved contact, so the file is left alone.
+    decode.assert_not_called()
     assert isinstance(result, str)
     assert "letter.pdf" in result
     assert "application/pdf" in result
-    # Path returned for caller to Read
+    assert "not in the user's Contacts" in result
+    # Path returned for a caller with filesystem tools.
     assert str(attachment) in result
 
 
 @patch("mac_messages_mcp.messages.query_messages_db")
-def test_oversize_image_falls_back_to_path(mock_query):
+def test_oversize_image_that_cannot_be_downscaled_falls_back_to_path(mock_query):
     with tempfile.TemporaryDirectory() as tmp:
         attachment = Path(tmp) / "big.jpg"
         attachment.write_bytes(b"\xff" * 200)
@@ -286,9 +289,15 @@ def test_oversize_image_falls_back_to_path(mock_query):
                 mime_type="image/jpeg",
                 transfer_name="big.jpg",
                 total_bytes=10_000_000,
+                is_from_me=1,
             ),
         ]
-        result = get_attachment(42, max_bytes=100)
+        with patch(
+            "mac_messages_mcp.decoder.decode",
+            return_value={"ok": False, "error": "unreadable"},
+        ) as decode:
+            result = get_attachment(42, max_bytes=100)
+    decode.assert_called_once()
     # Path-only string return (no inline bytes), but path must still be there
     assert isinstance(result, str)
     assert "max_bytes" in result.lower()
@@ -334,7 +343,7 @@ def test_jpeg_returns_path_and_image(mock_query):
 
 
 @patch("mac_messages_mcp.messages.query_messages_db")
-def test_heic_inline_conversion_is_disabled_by_default(
+def test_heic_is_not_decoded_in_process_without_a_sandbox(
     mock_query,
     tmp_path,
     monkeypatch,
@@ -349,23 +358,29 @@ def test_heic_inline_conversion_is_disabled_by_default(
             mime_type="image/heic",
             transfer_name="photo.heic",
             total_bytes=15,
+            is_from_me=1,
         ),
     ]
-    with patch("mac_messages_mcp.messages._convert_heic_to_png") as convert:
+    with (
+        patch("mac_messages_mcp.decoder.sandbox_available", return_value=False),
+        patch("mac_messages_mcp.decoder._run_worker") as run_worker,
+    ):
         result = get_attachment(42)
 
     assert isinstance(result, str)
-    assert "disabled" in result.lower()
+    assert "sandboxed decoder is not available" in result
     assert "MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1" in result
-    convert.assert_not_called()
+    run_worker.assert_not_called()
 
 
 @patch("mac_messages_mcp.messages.query_messages_db")
-def test_heic_inline_conversion_requires_explicit_opt_in(
+def test_heic_without_a_sandbox_requires_explicit_opt_in(
     mock_query,
     tmp_path,
     monkeypatch,
 ):
+    import base64
+
     from mcp.server.fastmcp import Image
 
     monkeypatch.setenv("MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING", "1")
@@ -378,17 +393,32 @@ def test_heic_inline_conversion_requires_explicit_opt_in(
             mime_type="image/heic",
             transfer_name="photo.heic",
             total_bytes=15,
+            is_from_me=1,
         ),
     ]
-    with patch(
-        "mac_messages_mcp.messages._heic_to_png_bytes",
-        return_value=b"png-bytes",
-    ) as convert:
+    reply = {
+        "ok": True,
+        "kind": "image",
+        "format": "jpeg",
+        "data": base64.b64encode(b"jpeg-bytes").decode("ascii"),
+        "width": 4,
+        "height": 3,
+        "original_width": 40,
+        "original_height": 30,
+    }
+    with (
+        patch("mac_messages_mcp.decoder.sandbox_available", return_value=False),
+        patch(
+            "mac_messages_mcp.decoder._run_worker",
+            return_value=reply,
+        ) as run_worker,
+    ):
         result = get_attachment(42)
 
     assert isinstance(result, list)
     assert any(isinstance(item, Image) for item in result)
-    convert.assert_called_once()
+    run_worker.assert_called_once()
+    assert run_worker.call_args.kwargs["sandboxed"] is False
 
 
 @patch("mac_messages_mcp.messages.query_messages_db")

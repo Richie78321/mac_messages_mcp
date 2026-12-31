@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `tool_get_attachment` returns what is in the file, so a client that cannot
+  reach the Mac's filesystem can read it. PDFs come back as page text, with
+  page images for scanned pages or on request (`as_images`), and `pages` to
+  select a range. Word, Excel, and PowerPoint files and text-like files (txt,
+  csv, json, vcf, ics) come back as text, paged with `max_chars` and `offset`.
+  HEIC photos and images over 1.5 MB come back as a downscaled JPEG instead of
+  a path. Audio and video still return the path only.
+- Attachments are decoded in a separate worker process under a deny-by-default
+  `sandbox-exec` profile (no file access, no network, no starting other
+  programs), which is what lets the above work without
+  `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING`. New dependency: `pypdfium2`.
+- Files are decoded only when the user sent them or the sender is in Contacts.
+  For any other sender `tool_get_attachment` asks the human to approve that
+  attachment through MCP elicitation and otherwise leaves it unopened.
 - Added an agent skill (`.claude/skills/mac-messages/SKILL.md`) that documents when and how to call each MCP tool, plus a README section on installing it for another project or agent.
 - Added `mac-messages-cli`, a terminal interface for the local Messages and Contacts databases: `recent`, `search`, `contact`, `contacts`, `chats`, `attachments`, `attachment`, `send`, and `check`. It reads and writes the same data as the MCP server under the same macOS permissions. `send` prompts for confirmation and refuses to send from a non-terminal stdin unless `--yes` is passed.
 - Attachment metadata can be read without loading inline image bytes (`_describe_attachment`), which the CLI uses to print an attachment's path and optionally copy the file.

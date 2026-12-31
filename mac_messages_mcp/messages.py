@@ -1,8 +1,8 @@
 # Copyright (c) 2023 Carter Lasalle
 """Core functionality for interacting with macOS Messages app."""
 
+import base64
 import difflib
-import io
 import logging
 import operator
 import os
@@ -33,7 +33,12 @@ from .phone import (
     lookup_keys,
     to_dialable_e164,
 )
-from .untrusted import bound_untrusted_output, neutralize_untrusted_text
+from . import decoder
+from .untrusted import (
+    bound_untrusted_output,
+    fit_untrusted_text,
+    neutralize_untrusted_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -4514,20 +4519,104 @@ def check_addressbook_access() -> str:
 # user-visible files, and parsing them is out of scope.
 _PLUGIN_PAYLOAD_UTI_PREFIX = "com.apple.messages.MSMessageExtensionBalloonPlugin"
 
-# MIME types we surface as inline image content rather than path metadata.
-_INLINE_IMAGE_MIMES = {
+# Image types every MCP client can display, returned byte-for-byte when small.
+# Anything else (HEIC, TIFF, oversize files) is re-encoded by the decoder.
+_PASSTHROUGH_IMAGE_MIMES = {
     "image/jpeg",
     "image/jpg",
     "image/png",
     "image/gif",
     "image/webp",
-    "image/heic",
-    "image/heif",
 }
 
-# Default cap on bytes returned inline. Above this we fall back to path
-# metadata so we don't blow context on a 50MB video the model didn't ask for.
+_IMAGE_SUFFIXES = {
+    "jpg",
+    "jpeg",
+    "png",
+    "gif",
+    "webp",
+    "heic",
+    "heif",
+    "tif",
+    "tiff",
+    "bmp",
+    "avif",
+}
+
+# Default cap on the bytes of one image returned inline.
 _DEFAULT_MAX_INLINE_BYTES = 5_000_000
+
+# Images above this are downscaled before being returned. A model reads a
+# 2048-pixel copy as well as the original, and it costs a fraction of the
+# transfer; phone photos are routinely several megabytes.
+_REENCODE_IMAGE_BYTES = 1_500_000
+_INLINE_IMAGE_MAX_EDGE = 2048
+
+# PDF pages returned as images in one call, and their combined size.
+_PDF_MAX_PAGE_IMAGES = 4
+_PDF_PAGE_IMAGE_BYTES = 700_000
+_PDF_IMAGE_BUDGET = 2_500_000
+_PDF_PAGE_MAX_EDGE = 2000
+
+# Document text returned in one call. The ceiling leaves room under the
+# untrusted-output cap for the characters neutralizing adds.
+_DEFAULT_MAX_TEXT_CHARS = 40_000
+_MAX_TEXT_CHARS = 90_000
+_MAX_TEXT_FILE_BYTES = 16_000_000
+
+_OFFICE_FORMATS = {
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": (
+        "pptx"
+    ),
+}
+_OFFICE_LABELS = {
+    "docx": "Word document",
+    "xlsx": "Excel workbook",
+    "pptx": "PowerPoint presentation",
+}
+
+# Text-like types that are not under ``text/``.
+_TEXT_MIMES = {
+    "application/json",
+    "application/x-ndjson",
+    "application/xml",
+    "application/yaml",
+    "application/x-yaml",
+    "application/csv",
+    "image/svg+xml",
+}
+_TEXT_SUFFIXES = {
+    "txt",
+    "md",
+    "csv",
+    "tsv",
+    "json",
+    "log",
+    "xml",
+    "html",
+    "htm",
+    "yaml",
+    "yml",
+    "srt",
+    "vtt",
+    "vcf",
+    "ics",
+    "svg",
+}
+
+# MIME values that say nothing about the file, so the extension decides.
+_GENERIC_MIMES = {"", "application/octet-stream", "application/zip"}
+
+_DECODE_FAILURES = {
+    "too_large": "the file is too large to decode",
+    "timeout": "decoding took too long",
+    "crashed": "the decoder stopped unexpectedly",
+    "encrypted": "it is password protected",
+    "unreadable": "the file is damaged or not in the expected format",
+    "unsupported": "this format is not supported",
+}
 
 _APPLE_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
 
@@ -4846,30 +4935,6 @@ def search_attachments(
     return "\n".join(lines)
 
 
-def _convert_heic_to_png(heic_bytes: bytes) -> bytes:
-    """Decode HEIC bytes and re-encode them as PNG (needs pillow-heif)."""
-    import pillow_heif  # type: ignore[import-untyped]
-    from PIL import Image as PILImage
-
-    pillow_heif.register_heif_opener()
-    image = PILImage.open(io.BytesIO(heic_bytes))
-    out = io.BytesIO()
-    image.save(out, format="PNG")
-    return out.getvalue()
-
-
-def _heic_to_png_bytes(heic_bytes: bytes) -> bytes | None:
-    """Convert HEIC bytes to PNG bytes.
-
-    Returns None when conversion isn't available on this machine
-    (pillow-heif not installed or libheif missing).
-    """
-    try:
-        return _convert_heic_to_png(heic_bytes)
-    except (ImportError, OSError, ValueError):
-        return None
-
-
 def _load_attachment_row(attachment_id: int) -> tuple[dict[str, Any] | None, str]:
     """Return ``(shaped_row, error_message)`` for one attachment ROWID.
 
@@ -4882,10 +4947,12 @@ def _load_attachment_row(attachment_id: int) -> tuple[dict[str, Any] | None, str
         SELECT
             {_ATTACHMENT_SELECT_COLS},
             m.is_from_me AS is_from_me,
-            m.handle_id AS handle_id
+            m.handle_id AS handle_id,
+            h.id AS sender_handle
         FROM message_attachment_join maj
         JOIN attachment a ON a.ROWID = maj.attachment_id
         JOIN message m ON m.ROWID = maj.message_id
+        LEFT JOIN handle h ON h.ROWID = m.handle_id
         WHERE a.ROWID = ?
         LIMIT 1
         """,
@@ -4896,7 +4963,12 @@ def _load_attachment_row(attachment_id: int) -> tuple[dict[str, Any] | None, str
         return None, f"Error querying attachment: {rows[0]['error']}"
     if not rows:
         return None, f"Attachment {attachment_id} not found."
-    return _shape_attachment(rows[0]), ""
+    shaped = _shape_attachment(rows[0])
+    # Who sent it decides whether the file may be decoded; see
+    # _unknown_attachment_sender.
+    shaped["is_from_me"] = bool(rows[0].get("is_from_me"))
+    shaped["sender_handle"] = rows[0].get("sender_handle")
+    return shaped, ""
 
 
 def _format_attachment_metadata(
@@ -4945,26 +5017,507 @@ def _describe_attachment(attachment_id: int) -> tuple[str, str | None]:
     return _format_attachment_metadata(attachment_id, shaped)
 
 
+def _attachment_kind(mime: str, path: str) -> tuple[str, str | None]:
+    """Classify how an attachment's contents can be returned.
+
+    Returns ``(kind, office_format)`` where ``kind`` is ``image``, ``pdf``,
+    ``office``, ``text``, or ``other``. The MIME type decides; the file
+    extension is consulted only when chat.db recorded no useful type.
+    """
+    suffix = Path(path).suffix.lstrip(".").lower()
+    generic = mime in _GENERIC_MIMES
+    if mime == "application/pdf" or (generic and suffix == "pdf"):
+        return "pdf", None
+    if mime in _OFFICE_FORMATS:
+        return "office", _OFFICE_FORMATS[mime]
+    if generic and suffix in _OFFICE_LABELS:
+        return "office", suffix
+    if mime.startswith("text/") or mime in _TEXT_MIMES:
+        return "text", None
+    if mime.startswith("image/") or (generic and suffix in _IMAGE_SUFFIXES):
+        return "image", None
+    if generic and suffix in _TEXT_SUFFIXES:
+        return "text", None
+    return "other", None
+
+
+def _unknown_attachment_sender(shaped: dict[str, Any]) -> str | None:
+    """Return the sender's handle when they are not someone the user knows.
+
+    Anyone who has the user's number can send a file, so decoding is limited
+    to attachments the user sent and attachments from people saved in
+    Contacts. Returns None for those; otherwise a label for the sender, whose
+    files are decoded only after the user approves.
+    """
+    if shaped.get("is_from_me"):
+        return None
+    handle = shaped.get("sender_handle")
+    if not handle:
+        return "an unidentified sender"
+    if _person_for_handle(str(handle))[1]:
+        return None
+    return str(handle)
+
+
+def _decode_attachment(
+    request: dict[str, Any],
+    path: str,
+    unknown_sender: str | None,
+) -> dict[str, Any]:
+    """Decode an attachment out of process, sandboxed unless the user opted out.
+
+    ``unknown_sender`` names a sender whose files have not been approved for
+    decoding; the file is then left untouched.
+    """
+    if unknown_sender is not None:
+        return {"ok": False, "error": "unknown_sender", "detail": unknown_sender}
+    return decoder.decode(
+        request,
+        path,
+        allow_unsandboxed=attachment_parsing_allowed(),
+    )
+
+
+def _decode_failure(reply: dict[str, Any]) -> str:
+    """Explain a failed decoder reply as a sentence fragment."""
+    error = str(reply.get("error") or "unreadable")
+    if error == "unknown_sender":
+        return (
+            f"it is from {reply.get('detail')}, who is not in the user's "
+            "Contacts, and files from unknown senders are decoded only after "
+            "the user approves (they can approve when asked, or add the sender "
+            "to Contacts)"
+        )
+    if error == "unavailable":
+        return (
+            "the sandboxed decoder is not available on this machine; set "
+            f"{ATTACHMENT_PARSING_ENV}=1 to decode without the sandbox"
+        )
+    if error == "missing_dependency":
+        package = neutralize_untrusted_text(reply.get("detail") or "decoding", 40)
+        return f"the {package} package is not installed"
+    return _DECODE_FAILURES.get(error, _DECODE_FAILURES["unreadable"])
+
+
+def _reply_image(entry: Any) -> Image | None:
+    """Turn one image entry of a decoder reply into an MCP image, if valid."""
+    if not isinstance(entry, dict):
+        return None
+    try:
+        data = base64.b64decode(entry["data"], validate=True)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return Image(data=data, format="jpeg") if data else None
+
+
+def _image_format(mime: str) -> str:
+    fmt = mime.split("/", 1)[1] if "/" in mime else "png"
+    if fmt == "jpg":
+        fmt = "jpeg"
+    return fmt if fmt in {"jpeg", "png", "gif", "webp"} else "png"
+
+
+def _inline_image(
+    metadata_text: str,
+    path: str,
+    mime: str,
+    max_bytes: int,
+    unknown_sender: str | None,
+) -> Any:
+    """Return an image inline, re-encoding it when it is large or not web-safe.
+
+    A small JPEG, PNG, GIF, or WebP is returned byte-for-byte. Larger files and
+    every other format (HEIC above all) go through the decoder and come back as
+    a downscaled JPEG.
+    """
+    actual_size = Path(path).stat().st_size
+    passthrough = mime in _PASSTHROUGH_IMAGE_MIMES
+    inline_limit = min(max_bytes, _REENCODE_IMAGE_BYTES)
+
+    if passthrough and actual_size <= inline_limit:
+        raw = Path(path).read_bytes()
+        return [metadata_text, Image(data=raw, format=_image_format(mime))]
+
+    reply = _decode_attachment(
+        {
+            "kind": "image",
+            "max_bytes": inline_limit,
+            "max_edge": _INLINE_IMAGE_MAX_EDGE,
+        },
+        path,
+        unknown_sender,
+    )
+    image = _reply_image(reply) if reply.get("ok") else None
+    if image is not None:
+        try:
+            note = (
+                f"Shown as a {int(reply['width'])}x{int(reply['height'])} JPEG "
+                f"copy; the original is {int(reply['original_width'])}x"
+                f"{int(reply['original_height'])}."
+            )
+        except (KeyError, TypeError, ValueError):
+            note = "Shown as a downscaled JPEG copy."
+        return [f"{metadata_text}\n{note}", image]
+
+    # No decoded copy, but a displayable image that fits the caller's limit
+    # can still go out untouched: that runs no decoder here.
+    if passthrough and actual_size <= max_bytes:
+        raw = Path(path).read_bytes()
+        return [metadata_text, Image(data=raw, format=_image_format(mime))]
+
+    if passthrough:
+        problem = (
+            f"Image of {actual_size / 1024:.0f} KB exceeds max_bytes={max_bytes} "
+            "and was not downscaled"
+        )
+    else:
+        problem = (
+            f"This image ({mime or 'unknown type'}) has to be converted before "
+            "it can be shown inline, and was not"
+        )
+    return (
+        f"{metadata_text}\n{problem}: {_decode_failure(reply)}. "
+        "The original is on the Mac at the path above."
+    )
+
+
+_PAGE_SPEC_ERROR = (
+    'Error: pages must look like "3", "1-5", "2,4-6", or "7-" '
+    "(pages are numbered from 1)."
+)
+_PAGE_SPEC_PART_RE = re.compile(r"(\d{1,6})(?:\s*(-)\s*(\d{1,6})?)?")
+
+
+def _parse_page_spec(
+    spec: str | None,
+) -> tuple[list[list[int | None]] | None, str | None]:
+    """Parse ``"3"``, ``"1-5"``, ``"2,4-6"``, or ``"7-"`` into page ranges.
+
+    Returns ``(ranges, error)``. ``ranges`` is None when no pages were named,
+    which means "from the first page"; an open end is stored as None.
+    """
+    if spec is None or not str(spec).strip():
+        return None, None
+    ranges: list[list[int | None]] = []
+    for part in str(spec).split(","):
+        match = _PAGE_SPEC_PART_RE.fullmatch(part.strip())
+        if match is None:
+            return None, _PAGE_SPEC_ERROR
+        start = int(match.group(1))
+        end: int | None = start
+        if match.group(2):
+            end = int(match.group(3)) if match.group(3) else None
+        if start < 1 or (end is not None and end < start):
+            return None, _PAGE_SPEC_ERROR
+        ranges.append([start, end])
+    if len(ranges) > 50:
+        return None, _PAGE_SPEC_ERROR
+    return ranges, None
+
+
+def _format_page_list(numbers: list[int]) -> str:
+    """Render page numbers compactly, e.g. ``[1, 2, 3, 7]`` as ``1-3, 7``."""
+    parts: list[str] = []
+    index = 0
+    while index < len(numbers):
+        end = index
+        while end + 1 < len(numbers) and numbers[end + 1] == numbers[end] + 1:
+            end += 1
+        first, last = numbers[index], numbers[end]
+        parts.append(str(first) if first == last else f"{first}-{last}")
+        index = end + 1
+    return ", ".join(parts)
+
+
+def _plural(numbers: list[int], singular: str, plural: str) -> str:
+    return singular if len(numbers) == 1 else plural
+
+
+def _inline_pdf(
+    metadata_text: str,
+    path: str,
+    pages: str | None,
+    as_images: bool,
+    max_chars: int,
+    max_bytes: int,
+    unknown_sender: str | None,
+) -> Any:
+    """Return a PDF's page text, with page images where the text is not enough.
+
+    A page with no text layer (a scan, a photo of a document) is attached as
+    an image automatically; ``as_images`` attaches every requested page. Long
+    documents come back a few pages at a time, and the header says which
+    ``pages`` value fetches the rest.
+    """
+    ranges, error = _parse_page_spec(pages)
+    if error is not None:
+        return f"{metadata_text}\n{error}"
+
+    reply = _decode_attachment(
+        {
+            "kind": "pdf",
+            "ranges": ranges,
+            "max_chars": max_chars,
+            "render": "all" if as_images else "auto",
+            "max_images": _PDF_MAX_PAGE_IMAGES,
+            "max_image_bytes": _PDF_PAGE_IMAGE_BYTES,
+            "image_budget": min(max_bytes, _PDF_IMAGE_BUDGET),
+            "max_edge": _PDF_PAGE_MAX_EDGE,
+        },
+        path,
+        unknown_sender,
+    )
+    if not reply.get("ok"):
+        return (
+            f"{metadata_text}\nThis PDF was not read: {_decode_failure(reply)}. "
+            "The file is on the Mac at the path above."
+        )
+
+    try:
+        page_count = int(reply.get("page_count") or 0)
+        next_page = int(reply["next_page"]) if reply.get("next_page") else None
+    except (TypeError, ValueError):
+        page_count, next_page = 0, None
+    entries = [e for e in (reply.get("pages") or []) if isinstance(e, dict)]
+
+    sections: list[str] = []
+    images: list[Image] = []
+    shown: list[int] = []
+    image_pages: list[int] = []
+    cut_page: int | None = None
+    budget = _MAX_TEXT_CHARS
+
+    for index, entry in enumerate(entries):
+        try:
+            number = int(entry.get("page") or 0)
+        except (TypeError, ValueError):
+            continue
+        text = str(entry.get("text") or "")
+        image = _reply_image(entry.get("image"))
+        if entry.get("error"):
+            body = "(this page could not be read)"
+        elif text:
+            body = text
+        elif image is not None:
+            body = "(no text on this page; it is attached as an image)"
+        else:
+            body = "(no text on this page)"
+
+        section = f"[Page {number}]\n{body}"
+        fitted = fit_untrusted_text(section, budget)
+        if len(fitted) < len(section):
+            if sections:
+                # Out of room: this page starts the next call.
+                next_page = number
+                break
+            # A single page larger than the whole budget: send what fits.
+            section, cut_page = fitted, number
+            following = entries[index + 1 :]
+            if following:
+                with suppress(TypeError, ValueError):
+                    next_page = int(following[0].get("page") or 0) or next_page
+        if entry.get("truncated"):
+            cut_page = number
+        budget -= len(neutralize_untrusted_text(section)) + 4
+        sections.append(section)
+        shown.append(number)
+        if image is not None:
+            images.append(image)
+            image_pages.append(number)
+        if cut_page == number:
+            break
+
+    notes = [f"PDF with {page_count} page{'' if page_count == 1 else 's'}."]
+    if shown:
+        notes.append(
+            f"The text of {_plural(shown, 'page', 'pages')} "
+            f"{_format_page_list(shown)} follows.",
+        )
+    else:
+        notes.append("No pages in the requested range.")
+    if image_pages:
+        label = (
+            f"{_plural(image_pages, 'Page', 'Pages')} "
+            f"{_format_page_list(image_pages)}"
+        )
+        if as_images:
+            verb = _plural(image_pages, "is attached as an image", "are attached")
+            notes.append(f"{label} {verb} as well.")
+        else:
+            notes.append(
+                f"{label} "
+                + _plural(
+                    image_pages,
+                    "has little or no text (likely a scan), so it is attached as an "
+                    "image.",
+                    "have little or no text (likely scans), so they are attached as "
+                    "images.",
+                ),
+            )
+    if cut_page is not None:
+        notes.append(
+            f"Page {cut_page} was cut off at the size limit; raise max_chars "
+            "to read all of it.",
+        )
+    if next_page is not None:
+        last = page_count
+        if ranges is not None and all(end is not None for _, end in ranges):
+            last = min(page_count, max(int(end or 0) for _, end in ranges))
+        more = f"{next_page}-{last}" if last > next_page else str(next_page)
+        notes.append(f'More pages remain: call again with pages="{more}".')
+    if reply.get("has_forms") and not as_images:
+        notes.append(
+            "This PDF has fillable form fields; filled-in values may only show "
+            "in page images (call again with as_images=true).",
+        )
+
+    header = f"{metadata_text}\n{' '.join(notes)}"
+    if not sections:
+        return header
+    return [header, "\n\n".join(sections), *images]
+
+
+def _inline_text_window(
+    metadata_text: str,
+    label: str,
+    text: str,
+    offset: int,
+    total_chars: int,
+) -> Any:
+    """Return one window of a document's text and how to fetch the next one."""
+    if total_chars <= 0:
+        return f"{metadata_text}\n{label} with no readable text."
+    chunk = fit_untrusted_text(text, _MAX_TEXT_CHARS)
+    if not chunk:
+        return (
+            f"{metadata_text}\n{label} with {total_chars} characters of text; "
+            f"offset {offset} is past the end."
+        )
+    end = offset + len(chunk)
+    note = (
+        f"{label} with {total_chars} characters of text. "
+        f"Characters {offset}-{end} follow."
+    )
+    if end < total_chars:
+        note += f" Call again with offset={end} to continue."
+    return [f"{metadata_text}\n{note}", chunk]
+
+
+def _inline_office(
+    metadata_text: str,
+    path: str,
+    office_format: str,
+    offset: int,
+    max_chars: int,
+    unknown_sender: str | None,
+) -> Any:
+    """Return the text of a Word, Excel, or PowerPoint attachment."""
+    label = _OFFICE_LABELS[office_format]
+    reply = _decode_attachment(
+        {
+            "kind": "office",
+            "format": office_format,
+            "offset": offset,
+            "max_chars": max_chars,
+        },
+        path,
+        unknown_sender,
+    )
+    if not reply.get("ok"):
+        return (
+            f"{metadata_text}\nThis {label} was not read: "
+            f"{_decode_failure(reply)}. The file is on the Mac at the path above."
+        )
+    try:
+        total_chars = int(reply.get("total_chars") or 0)
+    except (TypeError, ValueError):
+        total_chars = 0
+    return _inline_text_window(
+        metadata_text,
+        label,
+        str(reply.get("text") or ""),
+        offset,
+        total_chars,
+    )
+
+
+def _read_text_attachment(path: str) -> str | None:
+    """Decode a text-like file, or return None when it is really binary.
+
+    Reading bytes and decoding them as text runs no file-format parser, so
+    this stays in process.
+    """
+    with open(path, "rb") as handle:
+        raw = handle.read(_MAX_TEXT_FILE_BYTES)
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", errors="replace")
+    elif b"\x00" in raw[:4096]:
+        return None
+    else:
+        text = raw.decode("utf-8-sig", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+_NOT_INLINE_NOTE = (
+    "The contents of this file type cannot be returned inline: audio, video, "
+    "and other binary formats are not decoded. The file is on the Mac at the "
+    "path above."
+)
+
+
+def _inline_text(metadata_text: str, path: str, offset: int, max_chars: int) -> Any:
+    """Return the contents of a plain-text attachment (txt, csv, vcf, ...)."""
+    try:
+        text = _read_text_attachment(path)
+    except OSError:
+        return f"{metadata_text}\nCould not read this file from disk."
+    if text is None:
+        return f"{metadata_text}\n{_NOT_INLINE_NOTE}"
+    return _inline_text_window(
+        metadata_text,
+        "Text file",
+        text[offset : offset + max_chars],
+        offset,
+        len(text),
+    )
+
+
 @bound_untrusted_output
 def get_attachment(
     attachment_id: int,
     max_bytes: int = _DEFAULT_MAX_INLINE_BYTES,
-):
-    """Fetch a specific attachment by its ROWID.
+    pages: str | None = None,
+    as_images: bool = False,
+    max_chars: int = _DEFAULT_MAX_TEXT_CHARS,
+    offset: int = 0,
+    decode_unknown_sender: bool = False,
+) -> Any:
+    """Fetch a specific attachment by its ROWID and return its contents.
 
-    Always returns the resolved filesystem path so the human (or agent's
-    filesystem tools) can act on the file directly — share it, save it,
-    re-encode, attach elsewhere. Inline image bytes are a *bonus* added
-    when the file is a supported image MIME type and fits under
-    ``max_bytes``.
+    The first item is always a metadata line with the resolved filesystem
+    path, so a human (or an agent with filesystem tools) can act on the file
+    directly. What follows depends on the type:
+
+    - Images: the image itself. Small JPEG/PNG/GIF/WebP files are returned as
+      they are; larger ones, and HEIC/TIFF/BMP/AVIF, as a downscaled JPEG.
+    - PDFs: the text of each page, plus a page image for pages with no text
+      layer (or for every page when ``as_images`` is true). ``pages`` selects
+      pages; the header says how to fetch the rest of a long document.
+    - Word, Excel, PowerPoint: the document text, ``max_chars`` at a time from
+      ``offset``.
+    - Text-like files (txt, csv, json, vcf, ics, ...): the text, likewise.
+    - Audio, video, and anything else: the metadata line only.
+
+    PDFs, Office files, and re-encoded images are decoded in a separate
+    sandboxed process (see ``decoder``), never in this one, and only when the
+    user sent the file or the sender is in Contacts. For anyone else the file
+    is left undecoded unless ``decode_unknown_sender`` is true, which the
+    caller sets once the user has approved that attachment.
 
     Returns:
-        - ``[metadata_text, Image]`` (list) for image MIME types under
-          ``max_bytes`` (HEIC is converted to PNG inline if pillow-heif
-          is available). The text always includes the absolute path.
-        - ``str`` (metadata text only) for non-image types, missing files,
-          oversized images, HEIC without pillow-heif, missing rows, and DB
-          errors.
+        A ``str`` when only metadata or an error is available, otherwise a
+        list of the metadata text followed by document text and/or ``Image``
+        items.
 
     """
     shaped, error = _load_attachment_row(attachment_id)
@@ -4975,47 +5528,74 @@ def get_attachment(
     if path is None:
         return metadata_text
     mime = (shaped["mime_type"] or "").lower()
+    max_chars = max(1, min(int(max_chars), _MAX_TEXT_CHARS))
+    offset = max(0, int(offset))
 
-    # Non-image: path-only return so the caller can read with their own tools.
-    if mime not in _INLINE_IMAGE_MIMES:
-        return (
-            f"{metadata_text}\n"
-            f"This is not an image. Use your filesystem read tools on the path above."
+    unknown_sender = (
+        None if decode_unknown_sender else _unknown_attachment_sender(shaped)
+    )
+
+    kind, office_format = _attachment_kind(mime, path)
+    if kind == "image":
+        return _inline_image(metadata_text, path, mime, max_bytes, unknown_sender)
+    if kind == "pdf":
+        return _inline_pdf(
+            metadata_text,
+            path,
+            pages,
+            as_images,
+            max_chars,
+            max_bytes,
+            unknown_sender,
         )
-
-    # Oversize image: path-only, no inline bytes.
-    actual_size = Path(path).stat().st_size
-    if actual_size > max_bytes:
-        return (
-            f"{metadata_text}\n"
-            f"Image of {actual_size / 1024:.0f} KB exceeds max_bytes={max_bytes} — "
-            f"inline render skipped. Read the file directly from path above, "
-            f"or call again with a larger max_bytes."
+    if kind == "office" and office_format is not None:
+        return _inline_office(
+            metadata_text,
+            path,
+            office_format,
+            offset,
+            max_chars,
+            unknown_sender,
         )
+    if kind == "text":
+        return _inline_text(metadata_text, path, offset, max_chars)
+    return f"{metadata_text}\n{_NOT_INLINE_NOTE}"
 
-    raw = Path(path).read_bytes()
 
-    if mime in {"image/heic", "image/heif"}:
-        if not attachment_parsing_allowed():
-            return (
-                f"{metadata_text}\n"
-                "HEIC inline conversion is disabled because decoding untrusted "
-                "attachments in-process is off by default. Read the file directly "
-                "from path above, or set "
-                f"{ATTACHMENT_PARSING_ENV}=1 to enable it."
-            )
-        png = _heic_to_png_bytes(raw)
-        if png is None:
-            return (
-                f"{metadata_text}\n"
-                f"HEIC image but pillow-heif is not available for conversion. "
-                f"Install pillow-heif or read the file directly from path above."
-            )
-        return [metadata_text, Image(data=png, format="png")]
+def attachment_decode_gate(
+    attachment_id: int,
+    max_bytes: int = _DEFAULT_MAX_INLINE_BYTES,
+) -> str | None:
+    """Describe the approval needed before this attachment may be decoded.
 
-    fmt = mime.split("/", 1)[1] if "/" in mime else "png"
-    if fmt == "jpg":
-        fmt = "jpeg"
-    if fmt not in {"jpeg", "png", "gif", "webp"}:
-        fmt = "png"
-    return [metadata_text, Image(data=raw, format=fmt)]
+    Returns None when no approval is needed: the attachment is missing, its
+    contents are returned without decoding (a small JPEG, a text file), or it
+    comes from the user or one of their contacts. Otherwise returns a short
+    question to put to the user, naming the sender and the file.
+    """
+    shaped, _ = _load_attachment_row(attachment_id)
+    if shaped is None:
+        return None
+    path = shaped["path"]
+    if not path or not Path(path).exists():
+        return None
+    sender = _unknown_attachment_sender(shaped)
+    if sender is None:
+        return None
+
+    mime = (shaped["mime_type"] or "").lower()
+    kind, _ = _attachment_kind(mime, path)
+    if kind not in {"image", "pdf", "office"}:
+        return None
+    size = shaped["size_bytes"] or 0
+    if kind == "image" and mime in _PASSTHROUGH_IMAGE_MIMES and size <= max_bytes:
+        return None
+
+    filename = neutralize_untrusted_text(shaped["filename"] or "(no name)", 120)
+    return (
+        "Open an attachment from an unknown sender?\n\n"
+        f"{neutralize_untrusted_text(sender, 80)} is not in your Contacts and "
+        f"sent \"{filename}\" ({neutralize_untrusted_text(mime or 'unknown', 80)}, "
+        f"{size / 1024:.0f} KB). Opening it decodes the file in a sandboxed "
+        "process on this Mac."
+    )

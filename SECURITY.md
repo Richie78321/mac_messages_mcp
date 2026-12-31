@@ -29,7 +29,11 @@ Tool and resource payloads derived from Messages or Contacts are structurally ne
 
 Attachments are disabled by default. An operator can allow specific directories with `MAC_MESSAGES_ATTACHMENT_DIRS` (colon-separated); paths are checked after `realpath` and hidden paths, `~/.ssh`, and `~/Library` are always denied. This also blocks forwarding files received in Messages, which live under `~/Library/Messages/Attachments`. Attachment paths are validated again when a scheduled message fires.
 
-In-process PDF/OCR/HEIC decoding is disabled by default because native decoders running on attacker-sent files would execute inside the Full Disk Access process. Set `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` only if you accept that risk. Starting the server with `--read-only` or `MAC_MESSAGES_READ_ONLY=1` removes the send, schedule, and contact-creation tools.
+In-process PDF/OCR/HEIC decoding is disabled by default because native decoders running on attacker-sent files would execute inside the Full Disk Access process. Set `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` only if you accept that risk.
+
+`tool_get_attachment` decodes PDFs, Office files, HEIC, and oversize images in a separate worker process instead. The worker runs under `sandbox-exec` with a deny-by-default profile: it may read the Python interpreter and its libraries, and nothing else; it cannot write files, open sockets, or start other programs. The server opens the attachment and passes it as the worker's stdin, enforces a 30-second limit and a cap on the reply, and treats the reply as untrusted. If the sandbox cannot start, the file is not decoded unless the opt-in above is set. As a second limit, only files the user sent or received from someone in their Contacts are decoded; for any other sender the server asks the human to approve that attachment through MCP elicitation and leaves the file unopened when approval is missing, declined, or cannot be requested. Document text returned this way is third-party content like a message body and is fenced the same way; `tool_create_contact` is not approval-gated, so a client that lets a model add contacts unattended also lets it widen whose files are decoded.
+
+Starting the server with `--read-only` or `MAC_MESSAGES_READ_ONLY=1` removes the send, schedule, and contact-creation tools.
 
 ## Scorecard checks that cannot be set from this tree
 
