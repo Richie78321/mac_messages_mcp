@@ -19,10 +19,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sandbox-exec` profile (no file access, no network, no starting other
   programs), which is what lets the above work without
   `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING`. New dependency: `pypdfium2`.
-- Files are decoded without asking only when the user sent them, or the sender
-  is in Contacts and the user has sent them a one-to-one message in the past 7
-  days. For any other sender `tool_get_attachment` asks the human to approve
-  that attachment through MCP elicitation and otherwise leaves it unopened.
+- Files are decoded without asking only when the user sent them, or the
+  sender's address is on the new trusted-contacts list. For any other sender
+  the human has to approve that attachment, and it is otherwise left unopened.
+- `MAC_MESSAGES_TRUSTED_CONTACTS` lists exact phone numbers and email addresses
+  the operator trusts. It turns on `tool_send_text_to_trusted_contact`, which
+  sends a text-only message with no approval step to an address on the list,
+  or to a group chat whose members are all on it. No tool can change the list.
+- `MAC_MESSAGES_APPROVAL=client` (or `--approval client`) leaves approval to
+  the MCP client's own tool-call prompt, for clients that MCP elicitation
+  cannot reach, such as a remote connector behind a stdio-to-HTTP proxy. Every
+  send through such a client was refused before, with no way to approve it. In
+  this mode `tool_approve_attachment` records the human's approval to open one
+  attachment and checks the file name and sender it is given. The default,
+  `elicit`, is unchanged.
 - Added an agent skill (`.claude/skills/mac-messages/SKILL.md`) that documents when and how to call each MCP tool, plus a README section on installing it for another project or agent.
 - Added `mac-messages-cli`, a terminal interface for the local Messages and Contacts databases: `recent`, `search`, `contact`, `contacts`, `chats`, `attachments`, `attachment`, `send`, and `check`. It reads and writes the same data as the MCP server under the same macOS permissions. `send` prompts for confirmation and refuses to send from a non-terminal stdin unless `--yes` is passed.
 - Attachment metadata can be read without loading inline image bytes (`_describe_attachment`), which the CLI uses to print an attachment's path and optionally copy the file.

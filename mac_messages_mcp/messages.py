@@ -23,6 +23,7 @@ from typing import Any
 from mcp.server.fastmcp import Image
 from thefuzz import fuzz
 
+from . import decoder
 from .phone import (
     canonical_handle,
     contact_key,
@@ -33,7 +34,6 @@ from .phone import (
     lookup_keys,
     to_dialable_e164,
 )
-from . import decoder
 from .untrusted import (
     bound_untrusted_output,
     fit_untrusted_text,
@@ -50,6 +50,10 @@ READ_ONLY_ENV = "MAC_MESSAGES_READ_ONLY"
 ATTACHMENT_DIRS_ENV = "MAC_MESSAGES_ATTACHMENT_DIRS"
 ATTACHMENT_PARSING_ENV = "MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING"
 MARK_READ_ENV = "MAC_MESSAGES_ALLOW_MARK_READ"
+APPROVAL_ENV = "MAC_MESSAGES_APPROVAL"
+APPROVAL_ELICIT = "elicit"
+APPROVAL_CLIENT = "client"
+TRUSTED_CONTACTS_ENV = "MAC_MESSAGES_TRUSTED_CONTACTS"
 
 
 def _env_flag(name: str) -> bool:
@@ -64,6 +68,142 @@ def is_read_only() -> bool:
 def mark_read_allowed() -> bool:
     """Return True only when marking conversations read/unread was enabled."""
     return _env_flag(MARK_READ_ENV)
+
+
+def approval_mode() -> str:
+    """Return who asks the human for approval: this server or the MCP client.
+
+    Sends, scheduled sends, and opening a file from a sender who is not trusted
+    all need a human to say yes. "elicit", the default, has the server ask
+    through MCP elicitation and refuse when it cannot. "client" leaves the
+    asking to the MCP client's own tool-call approval, for clients and proxies
+    that cannot carry elicitation. Any other value counts as "elicit", so a
+    typo never switches approval off.
+    """
+    value = os.environ.get(APPROVAL_ENV, "").strip().lower()
+    if value == APPROVAL_CLIENT:
+        return APPROVAL_CLIENT
+    return APPROVAL_ELICIT
+
+
+_EMAIL_ADDRESS_RE = re.compile(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+")
+
+
+def normalize_contact_address(value: str | None) -> str | None:
+    """Return one exact, comparable address: an E.164 number or an email.
+
+    Returns None for anything else, a contact name, a ``contact:N`` selector,
+    and a chat ID among them, so trust is only ever decided on the address a
+    message is actually sent to or came from.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if "@" in text:
+        return text.lower() if _EMAIL_ADDRESS_RE.fullmatch(text) else None
+    if _looks_like_phone_input(text):
+        return _format_phone_for_messages(text) or None
+    return None
+
+
+def _trusted_contact_entries() -> tuple[frozenset[str], tuple[str, ...]]:
+    """Parse the operator's trusted-contacts list into addresses and rejects."""
+    raw = os.environ.get(TRUSTED_CONTACTS_ENV, "")
+    trusted: set[str] = set()
+    rejected: list[str] = []
+    for entry in re.split(r"[,;\n]", raw):
+        if not entry.strip():
+            continue
+        address = normalize_contact_address(entry)
+        if address is None:
+            rejected.append(entry.strip())
+        else:
+            trusted.add(address)
+    return frozenset(trusted), tuple(rejected)
+
+
+def trusted_contacts() -> frozenset[str]:
+    """Return the addresses the operator trusts, as exact numbers and emails.
+
+    The list comes only from the server's own configuration
+    (``MAC_MESSAGES_TRUSTED_CONTACTS``, separated by commas, semicolons, or
+    newlines). No tool can change it, so an agent cannot add to it. Text-only
+    messages to these addresses are sent without asking, and files they sent
+    are opened without asking. Entries that are not a usable phone number or
+    email are left out rather than guessed at.
+    """
+    return _trusted_contact_entries()[0]
+
+
+def rejected_trusted_contact_entries() -> tuple[str, ...]:
+    """Return list entries that were ignored because they are not an address."""
+    return _trusted_contact_entries()[1]
+
+
+def is_trusted_contact(address: str | None) -> bool:
+    """Whether this exact phone number or email is on the trusted list."""
+    normalized = normalize_contact_address(address)
+    return normalized is not None and normalized in trusted_contacts()
+
+
+_GROUP_CHAT_SERVICES = frozenset({"imessage", "sms", "rcs", "any"})
+_CHAT_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9._@+-]+")
+
+
+def _group_chat_identifier(chat_id: str | None) -> str | None:
+    """Return the ``chat_identifier`` inside a group chat ID, or None if malformed.
+
+    Accepts the bare identifier (``chat123``) and the guid form Messages uses
+    (``iMessage;+;chat123``). Anything else is refused, so the chat whose
+    members are checked is the chat the message is sent to.
+    """
+    text = str(chat_id or "").strip()
+    parts = text.split(";")
+    if len(parts) == 3:
+        service, marker, identifier = parts
+        if service.lower() not in _GROUP_CHAT_SERVICES or marker not in {"+", "-"}:
+            return None
+    elif len(parts) == 1:
+        identifier = parts[0]
+    else:
+        return None
+    return identifier if _CHAT_IDENTIFIER_RE.fullmatch(identifier) else None
+
+
+def group_chat_trust(chat_id: str | None) -> tuple[bool, str]:
+    """Whether every member of this group chat is on the trusted list.
+
+    Returns ``(True, "")`` only when the chat is found, its members can be
+    read, and each member's address is trusted. Otherwise ``(False, reason)``;
+    any doubt, a lookup error included, reads as not trusted.
+    """
+    identifier = _group_chat_identifier(chat_id)
+    if identifier is None:
+        return False, "that is not a group chat ID"
+    rows = query_messages_db(
+        "SELECT ROWID AS chat_row_id FROM chat WHERE chat_identifier = ? "
+        "ORDER BY ROWID",
+        (identifier,),
+    )
+    if not rows or "error" in rows[0]:
+        return False, "that group chat was not found"
+    rowids = [
+        rowid
+        for row in rows
+        if (rowid := _int_or_none(row.get("chat_row_id"))) is not None
+    ]
+    members = {
+        handle for handles in _group_participants(rowids).values() for handle in handles
+    }
+    if not members:
+        return False, "the members of that group chat could not be read"
+    outsiders = sorted(m for m in members if not is_trusted_contact(m))
+    if outsiders:
+        return False, (
+            f"{len(outsiders)} of its {len(members)} member(s) are not on the "
+            "trusted-contacts list: " + ", ".join(outsiders[:5])
+        )
+    return True, ""
 
 
 def attachment_parsing_allowed() -> bool:
@@ -5041,49 +5181,15 @@ def _attachment_kind(mime: str, path: str) -> tuple[str, str | None]:
     return "other", None
 
 
-# A sender's files are decoded without asking only when the user wrote to
-# them, one to one, within this many days.
-_TRUSTED_SENDER_DAYS = 7
-
-
-def _user_messaged_recently(sender_handle: str) -> bool:
-    """Whether the user sent this person a one-to-one message in the last week.
-
-    Every address of the same contact counts, since a thread moves between a
-    phone number and an email, and between iMessage and SMS. Group chats do
-    not: writing to a group is not writing to each of its members. Any error
-    reads as "no", which leaves the file undecoded.
-    """
-    addresses, _ = _addresses_for_address(sender_handle)
-    chat_rowids = _direct_chat_rowids(_handle_rowids_for_addresses(addresses))
-    if not chat_rowids:
-        return False
-    since = datetime.now(timezone.utc) - timedelta(days=_TRUSTED_SENDER_DAYS)
-    placeholders = ", ".join("?" for _ in chat_rowids)
-    rows = query_messages_db(
-        f"""
-        SELECT 1 AS sent
-        FROM chat_message_join cmj
-        JOIN message m ON m.ROWID = cmj.message_id
-        WHERE cmj.chat_id IN ({placeholders})
-          AND m.is_from_me = 1
-          AND CAST(m.date AS INTEGER) >= ?
-        LIMIT 1
-        """,
-        (*chat_rowids, _to_apple_ns(since)),
-    )
-    return bool(rows) and rows[0].get("sent") == 1
-
-
 def _sender_needing_approval(shaped: dict[str, Any]) -> tuple[str, str] | None:
     """Return ``(who, why)`` when this sender's files need the user's approval.
 
     Anyone who has the user's number can send a file, and a decoder bug is how
     such a file would attack the Mac. So a file is decoded without asking only
-    when the user sent it, or when its sender is both saved in Contacts and
-    someone the user has written to, one to one, in the last week. Returns None
-    for those. Otherwise ``who`` labels the sender and ``why`` is
-    ``unidentified``, ``not_in_contacts``, or ``not_recent``.
+    when the user sent it, or when its sender's address is on the operator's
+    trusted-contacts list. Returns None for those. Otherwise ``who`` labels the
+    sender and ``why`` is ``unidentified`` or ``not_trusted``. Being saved in
+    Contacts is not enough: the list is matched on the exact address.
     """
     if shaped.get("is_from_me"):
         return None
@@ -5091,22 +5197,18 @@ def _sender_needing_approval(shaped: dict[str, Any]) -> tuple[str, str] | None:
     if not handle:
         return "an unidentified sender", "unidentified"
     handle = str(handle)
+    if is_trusted_contact(handle):
+        return None
     name = _person_for_handle(handle)[1]
-    if not name:
-        return handle, "not_in_contacts"
-    if not _user_messaged_recently(handle):
-        return f"{name} ({handle})", "not_recent"
-    return None
+    return (f"{name} ({handle})" if name else handle), "not_trusted"
 
 
 def _describe_unapproved_sender(sender: tuple[str, str], *, to_user: bool) -> str:
     """Phrase who sent a file and why it was not opened without asking."""
     who, why = sender
-    your, you = ("your", "you have") if to_user else ("the user's", "the user has")
-    if why == "not_in_contacts":
-        return f"{who}, who is not in {your} Contacts"
-    if why == "not_recent":
-        return f"{who}, whom {you} not messaged in the past {_TRUSTED_SENDER_DAYS} days"
+    if why == "not_trusted":
+        your = "your" if to_user else "the server's"
+        return f"{who}, who is not on {your} trusted-contacts list"
     return who
 
 
@@ -5137,11 +5239,17 @@ def _decode_failure(reply: dict[str, Any]) -> str:
     """Explain a failed decoder reply as a sentence fragment."""
     error = str(reply.get("error") or "unreadable")
     if error == "unapproved_sender":
+        how = (
+            "ask the user, then call tool_approve_attachment with this "
+            "attachment's id, file name, and sender address, which the user "
+            "confirms in their app"
+            if approval_mode() == APPROVAL_CLIENT
+            else "the user has to approve the attachment when asked"
+        )
         return (
             f"it is from {reply.get('detail')}. Files are opened without asking "
-            "only when the sender is a saved contact the user has messaged in "
-            f"the past {_TRUSTED_SENDER_DAYS} days; otherwise the user has to "
-            "approve the attachment when asked"
+            "only when the user sent them or the sender is on the server's "
+            f"trusted-contacts list; otherwise {how}"
         )
     if error == "unavailable":
         return (
@@ -5624,7 +5732,7 @@ def attachment_decode_gate(
 
     Returns None when no approval is needed: the attachment is missing, its
     contents are returned without decoding (a small JPEG, a text file), or it
-    comes from the user or from a contact they have messaged in the past week.
+    comes from the user or from an address on the trusted-contacts list.
     Otherwise returns a short question to put to the user, naming the sender
     and the file.
     """
@@ -5657,3 +5765,32 @@ def attachment_decode_gate(
         f"{size / 1024:.0f} KB) is from {who}. Opening it decodes the file in "
         "a sandboxed process on this Mac."
     )
+
+
+def attachment_approval_request(attachment_id: int) -> dict[str, str] | None:
+    """Describe an attachment whose decoding the user has to approve.
+
+    Returns None when there is nothing to approve: the attachment is missing,
+    is not a kind that gets decoded, or comes from the user or a trusted
+    address. Otherwise returns the ``filename`` and ``sender`` address as
+    stored, which an approval must name exactly, and ``who``, a label for the
+    sender. Size is ignored, so an image small enough to pass through today
+    can still be approved for a later, smaller ``max_bytes``.
+    """
+    shaped, _ = _load_attachment_row(attachment_id)
+    if shaped is None:
+        return None
+    path = shaped["path"]
+    if not path or not Path(path).exists():
+        return None
+    sender = _sender_needing_approval(shaped)
+    if sender is None:
+        return None
+    kind, _ = _attachment_kind((shaped["mime_type"] or "").lower(), path)
+    if kind not in {"image", "pdf", "office"}:
+        return None
+    return {
+        "filename": str(shaped["filename"] or ""),
+        "sender": str(shaped.get("sender_handle") or ""),
+        "who": _describe_unapproved_sender(sender, to_user=True),
+    }

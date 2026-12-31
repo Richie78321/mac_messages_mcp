@@ -7,6 +7,8 @@ fixtures make that the default, so a test that forgets fails loudly instead of
 texting someone from the machine it runs on.
 """
 
+import os
+
 import pytest
 
 import mac_messages_mcp.messages as messages
@@ -41,3 +43,24 @@ def _no_real_databases(monkeypatch, tmp_path):
     monkeypatch.setattr(messages, "_PHONE_TO_DETAILS_MAP", {})
     monkeypatch.setattr(messages, "_KEY_TO_PERSON", {}, raising=False)
     monkeypatch.setattr(messages, "_PERSON_KEYS", {}, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _default_approval_settings():
+    """Start and end every test the way the server ships.
+
+    The server asks for approval itself and trusts nobody. A test that changes
+    either setting through the environment or a ``configure_*`` call cannot
+    leak it into the next test, where it would quietly switch approval off.
+    """
+    from mac_messages_mcp import server
+
+    def reset():
+        os.environ.pop(messages.APPROVAL_ENV, None)
+        os.environ.pop(messages.TRUSTED_CONTACTS_ENV, None)
+        server._approved_attachments.clear()
+        server._sync_optional_tools()
+
+    reset()
+    yield
+    reset()

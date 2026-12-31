@@ -56,7 +56,7 @@ untrusted data on the way back to the model.
 | Context | Per-message service (iMessage/SMS/RCS), unread and delivery state, tapbacks, and threaded replies |
 | Contacts | Fuzzy contact lookup by approximate name, send-ready phone numbers, and contact creation |
 | Group chats | Named group chat discovery with stable chat IDs reused for reads and sends |
-| Sending | iMessage with SMS/RCS fallback, file attachments, required human approval through MCP elicitation, and iMessage reachability checks |
+| Sending | iMessage with SMS/RCS fallback, file attachments, required human approval, an optional trusted-contacts list for text-only sends, and iMessage reachability checks |
 | Scheduling | Queue a message for later delivery while the server process stays alive |
 | Attachments | Metadata search, best-effort text/PDF content search (PDF/OCR opt-in), and contents on fetch: images (HEIC and large photos as downscaled JPEG), PDF text and page images, Word/Excel/PowerPoint and text files as text; local paths for audio and video |
 | Diagnostics | Messages and Contacts database permission checks from inside the MCP client |
@@ -318,7 +318,9 @@ this.
 | `tool_check_db_access`             | Diagnose access to `~/Library/Messages/chat.db`                                                                     | Read-only                       |
 | `tool_check_contacts`              | Return a contact count and a small sample                                                                           | Read-only                       |
 | `tool_check_addressbook`           | Diagnose Contacts/AddressBook database access                                                                       | Read-only                       |
-| `tool_send_message`                | Send one direct or group message through Messages.app, optionally with file attachments; requires human elicitation approval | **Sends a real message**        |
+| `tool_send_message`                | Send one direct or group message through Messages.app, optionally with file attachments; requires human approval | **Sends a real message**        |
+| `tool_send_text_to_trusted_contact` | Send a text-only message, with no approval step, to an address on the trusted-contacts list or a group of them; off unless the list is set | **Sends a real message**        |
+| `tool_approve_attachment`          | Record the human's approval to open one attachment from an untrusted sender; only with `--approval client`          | **Records an approval**         |
 | `tool_create_contact`              | Create one Contacts.app entry with a phone number                                                                   | **Changes Contacts**            |
 | `tool_mark_conversation`           | Mark one conversation read or unread by driving the Messages window; off unless `--allow-mark-read`                 | **Changes read state**          |
 | `tool_schedule_message`            | Queue a message for later delivery while this server process runs                                                   | **Sends a real message later**  |
@@ -448,13 +450,12 @@ Two rules decide whether a file is decoded at all:
   file is left undecoded unless `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` is
   set, which decodes without it.
 - **Whose.** Files are decoded without asking only if you sent them, or the
-  sender is saved in your Contacts *and* you have sent them a one-to-one
-  message in the past 7 days. For anyone else, including a contact you have not
-  written to lately, `tool_get_attachment` asks you to approve that one
-  attachment through MCP elicitation; if you decline, or the client cannot ask,
-  the file is left unopened and the result says why. Messages you sent to a
-  group chat do not count. Small web images and text files are not affected,
-  since returning them runs no decoder.
+  sender's address is on your trusted-contacts list (see
+  [Who approves, and who is trusted](#who-approves-and-who-is-trusted)). For
+  anyone else, a saved contact included, you have to approve that one
+  attachment, and until you do the file is left unopened and the result says
+  why. Small web images and text files are not affected, since returning them
+  runs no decoder.
 
 PDF text extraction and image OCR in `tool_search_attachment_contents` still
 run in process and so still require `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1`.
@@ -463,9 +464,10 @@ filtered out.
 
 ### Sending and attachment policy
 
-- `tool_send_message` and `tool_schedule_message` always ask the human to
-  approve through MCP elicitation. If the client does not support elicitation,
-  nothing is sent or scheduled. `confirm=false` is refused.
+- `tool_send_message` and `tool_schedule_message` need the human's approval.
+  By default the server asks through MCP elicitation; if the client does not
+  support elicitation, nothing is sent or scheduled, and `confirm=false` is
+  refused.
 - Sending attachments is disabled by default. Set
   `MAC_MESSAGES_ATTACHMENT_DIRS` to a colon-separated list of directories that
   may be attached. Paths are checked after `realpath`, and hidden files or
@@ -475,6 +477,41 @@ filtered out.
   remove `tool_send_message`, `tool_schedule_message`,
   `tool_list_scheduled_messages`, `tool_cancel_scheduled_message`,
   `tool_create_contact`, and `tool_mark_conversation`; only read tools remain.
+
+### Who approves, and who is trusted
+
+Sending, scheduling, and opening a file from a sender who is not trusted each
+need a human to say yes. Two settings, read from the server's environment,
+decide how. No tool can change either one.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `MAC_MESSAGES_APPROVAL` (or `--approval`) | `elicit` | `elicit`: the server asks through MCP elicitation and refuses a client that cannot be asked. `client`: the server does not ask, and the MCP client's own prompt for the tool call is the approval. Any other value counts as `elicit`. |
+| `MAC_MESSAGES_TRUSTED_CONTACTS` | empty | Exact phone numbers and email addresses, separated by commas. Text-only messages to them are sent with no approval step, and files they sent are opened with no approval step. |
+
+**`client` approval** is for a client that elicitation cannot reach, such as a
+remote connector that talks to the server through a stdio-to-HTTP proxy. Use it
+only with a client that shows each tool call to you first, and set that client
+to ask every time for `tool_send_message`, `tool_schedule_message`, and
+`tool_approve_attachment`. If the client is set to always allow them, nothing
+stands between the model and a send. In this mode an untrusted sender's file is
+opened only after `tool_approve_attachment` is called for it, and that call has
+to name the attachment's file name and sender address correctly, so the prompt
+you approve describes the file that gets opened.
+
+**The trusted list** turns on `tool_send_text_to_trusted_contact`, the one send
+tool meant to run without a prompt. The list:
+
+- is matched on the exact address. A contact name, a `contact:N` selector, or
+  being saved in Contacts earns nothing;
+- covers a group chat only when every member is on it;
+- never covers attachments, which always go through `tool_send_message`;
+- is changed only by editing the server's configuration and restarting it.
+
+A text to a trusted contact goes out with nobody reviewing it. A model misled
+by something it read can still text those people, and can put text from other
+conversations in the message, so keep the list to the few people you would
+accept that for.
 
 ### Marking conversations read or unread (off by default)
 
@@ -551,17 +588,21 @@ AppleScript into Messages.app. Model-facing payloads pass through
   size-limited. Filename, MIME, path, and document text are neutralized with
   the same boundary; image payloads are preserved. PDFs, Office files, and
   re-encoded images are decoded in a sandboxed child process, and only for
-  files you sent or received from a saved contact you messaged in the past
-  week, unless you approve the attachment. Decoding inside the server process
+  files you sent or received from an address on your trusted-contacts list,
+  unless you approve the attachment. Decoding inside the server process
   stays off by default
   (`MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` opts in).
 - Sending is isolated in `tool_send_message` and `tool_schedule_message`,
   escapes AppleScript inputs, and uses a bounded execution timeout. Both
   require human approval through MCP elicitation and fail closed when the client
-  cannot ask; outgoing attachments are disabled unless
+  cannot ask, unless the operator left approval to the client
+  (`MAC_MESSAGES_APPROVAL=client`); outgoing attachments are disabled unless
   `MAC_MESSAGES_ATTACHMENT_DIRS` allows their directory, with hidden paths,
   `~/.ssh`, and `~/Library` always denied. `--read-only` removes all write
   tools.
+- `tool_send_text_to_trusted_contact` sends text only, with no approval step,
+  and only to addresses on `MAC_MESSAGES_TRUSTED_CONTACTS` or group chats made
+  up of them. It is not offered when the list is empty.
 - Full Disk Access is broader than Messages access. Grant it only to MCP clients
   you trust and review the destination before approving a send.
 
