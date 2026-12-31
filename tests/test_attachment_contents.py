@@ -10,9 +10,11 @@ canned chat.db rows, as in the rest of the suite.
 import asyncio
 import io
 import json
+import sqlite3
 import subprocess
 import sys
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -943,21 +945,74 @@ def _pdf_from(tmp_path: Path, sender_handle: str | None):
     return row
 
 
-@patch("mac_messages_mcp.messages.query_messages_db")
-def test_file_from_a_saved_contact_is_decoded(mock_query, tmp_path):
-    mock_query.return_value = [_pdf_from(tmp_path, "+15551230000")]
-
-    with (
+def _known_contact(*, messaged_recently: bool):
+    """Patch the sender to be a saved contact, written to recently or not."""
+    return (
         patch(
             "mac_messages_mcp.messages._person_for_handle",
             return_value=("key:+15551230000", "Alex Example"),
         ),
+        patch(
+            "mac_messages_mcp.messages._user_messaged_recently",
+            return_value=messaged_recently,
+        ),
+    )
+
+
+@patch("mac_messages_mcp.messages.query_messages_db")
+def test_file_from_a_contact_the_user_wrote_to_this_week_is_decoded(
+    mock_query,
+    tmp_path,
+):
+    mock_query.return_value = [_pdf_from(tmp_path, "+15551230000")]
+    contact, recent = _known_contact(messaged_recently=True)
+
+    with (
+        contact,
+        recent,
         patch("mac_messages_mcp.decoder.decode", return_value=_PDF_REPLY) as decode,
     ):
         result = get_attachment(42)
 
     decode.assert_called_once()
     assert "Invoice total $40" in _texts(result)[1]
+
+
+@patch("mac_messages_mcp.messages.query_messages_db")
+def test_file_from_a_contact_the_user_has_not_written_to_is_not_decoded(
+    mock_query,
+    tmp_path,
+):
+    mock_query.return_value = [_pdf_from(tmp_path, "+15551230000")]
+    contact, recent = _known_contact(messaged_recently=False)
+
+    with (
+        contact,
+        recent,
+        patch("mac_messages_mcp.decoder.decode", return_value=_PDF_REPLY) as decode,
+    ):
+        result = get_attachment(42)
+
+    decode.assert_not_called()
+    assert isinstance(result, str)
+    assert "This PDF was not read" in result
+    assert "Alex Example (+15551230000)" in result
+    assert "has not messaged in the past 7 days" in result
+
+
+@patch("mac_messages_mcp.messages.query_messages_db")
+def test_being_in_contacts_is_checked_before_message_history(mock_query, tmp_path):
+    mock_query.return_value = [_pdf_from(tmp_path, "+15559990000")]
+
+    with (
+        patch("mac_messages_mcp.messages._user_messaged_recently") as recent,
+        patch("mac_messages_mcp.decoder.decode") as decode,
+    ):
+        get_attachment(42)
+
+    # Not a saved contact: refused without consulting message history at all.
+    recent.assert_not_called()
+    decode.assert_not_called()
 
 
 @patch("mac_messages_mcp.messages.query_messages_db")
@@ -980,7 +1035,7 @@ def test_file_from_an_unknown_number_is_decoded_once_approved(mock_query, tmp_pa
     mock_query.return_value = [_pdf_from(tmp_path, "+15559990000")]
 
     with patch("mac_messages_mcp.decoder.decode", return_value=_PDF_REPLY) as decode:
-        result = get_attachment(42, decode_unknown_sender=True)
+        result = get_attachment(42, sender_approved=True)
 
     decode.assert_called_once()
     assert "Invoice total $40" in _texts(result)[1]
@@ -1013,11 +1068,16 @@ def test_gate_asks_only_when_an_unknown_sender_file_needs_decoding(
     assert "invoice.pdf" in question
     assert "not in your Contacts" in question
 
-    with patch(
-        "mac_messages_mcp.messages._person_for_handle",
-        return_value=("key:x", "Alex Example"),
-    ):
+    contact, recent = _known_contact(messaged_recently=True)
+    with contact, recent:
         assert attachment_decode_gate(42) is None
+
+    contact, stale = _known_contact(messaged_recently=False)
+    with contact, stale:
+        question = attachment_decode_gate(42)
+    assert question is not None
+    assert "Alex Example" in question
+    assert "you have not messaged in the past 7 days" in question
 
     small = _attachment(
         tmp_path,
@@ -1075,9 +1135,9 @@ class _FakeContext:
 
 @pytest.fixture(autouse=True)
 def _forget_approvals():
-    server._approved_unknown_attachments.clear()
+    server._approved_attachments.clear()
     yield
-    server._approved_unknown_attachments.clear()
+    server._approved_attachments.clear()
 
 
 def _call_tool(ctx, **kwargs):
@@ -1121,25 +1181,137 @@ def test_tool_leaves_the_file_unopened_without_approval(mock_query, tmp_path, ct
     decode.assert_not_called()
     assert isinstance(result, str)
     assert "not in the user's Contacts" in result
-    assert server._approved_unknown_attachments == set()
+    assert server._approved_attachments == set()
 
 
 @patch("mac_messages_mcp.messages.query_messages_db")
 def test_tool_does_not_ask_for_a_contacts_file(mock_query, tmp_path):
     mock_query.return_value = [_pdf_from(tmp_path, "+15551230000")]
     ctx = _FakeContext(approve=False)
+    contact, recent = _known_contact(messaged_recently=True)
 
     with (
-        patch(
-            "mac_messages_mcp.messages._person_for_handle",
-            return_value=("key:+15551230000", "Alex Example"),
-        ),
+        contact,
+        recent,
         patch("mac_messages_mcp.decoder.decode", return_value=_PDF_REPLY),
     ):
         result = _call_tool(ctx)
 
     assert ctx.questions == []
     assert "Invoice total $40" in _texts(result)[1]
+
+
+@patch("mac_messages_mcp.messages.query_messages_db")
+def test_tool_asks_for_a_contact_the_user_has_not_written_to(mock_query, tmp_path):
+    mock_query.return_value = [_pdf_from(tmp_path, "+15551230000")]
+    ctx = _FakeContext(approve=True)
+    contact, recent = _known_contact(messaged_recently=False)
+
+    with (
+        contact,
+        recent,
+        patch("mac_messages_mcp.decoder.decode", return_value=_PDF_REPLY),
+    ):
+        result = _call_tool(ctx)
+
+    assert len(ctx.questions) == 1
+    assert "Alex Example" in ctx.questions[0]
+    assert "Invoice total $40" in _texts(result)[1]
+
+
+# ---------------------------------------------------------------------------
+# "Messaged in the past week", against a real chat.db
+# ---------------------------------------------------------------------------
+
+_ALEX = "+15551230000"
+
+
+def _chat_db(tmp_path: Path, monkeypatch) -> sqlite3.Connection:
+    """Create a minimal chat.db with Alex in a 1:1 chat (1) and a group (2)."""
+    path = tmp_path / "chat.db"
+    db = sqlite3.connect(path)
+    db.executescript(
+        """
+        CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT);
+        CREATE TABLE chat (
+            ROWID INTEGER PRIMARY KEY, chat_identifier TEXT, style INTEGER,
+            display_name TEXT
+        );
+        CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
+        CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+        CREATE TABLE message (
+            ROWID INTEGER PRIMARY KEY, date INTEGER, is_from_me INTEGER,
+            handle_id INTEGER
+        );
+        INSERT INTO handle VALUES (1, '+15551230000', 'iMessage');
+        INSERT INTO handle VALUES (2, '+15557770000', 'iMessage');
+        INSERT INTO chat VALUES (1, '+15551230000', 45, NULL);
+        INSERT INTO chat VALUES (2, 'chat123', 43, 'Trip');
+        INSERT INTO chat_handle_join VALUES (1, 1);
+        INSERT INTO chat_handle_join VALUES (2, 1);
+        INSERT INTO chat_handle_join VALUES (2, 2);
+        """,
+    )
+    db.commit()
+    monkeypatch.setattr(messages, "get_messages_db_path", lambda: str(path))
+    return db
+
+
+def _add_message(db, chat_id: int, *, days_ago: float, from_me: bool) -> None:
+    when = datetime.now(timezone.utc) - timedelta(days=days_ago)
+    cursor = db.execute(
+        "INSERT INTO message (date, is_from_me, handle_id) VALUES (?, ?, ?)",
+        (messages._to_apple_ns(when), int(from_me), 0 if from_me else 1),
+    )
+    db.execute(
+        "INSERT INTO chat_message_join VALUES (?, ?)",
+        (chat_id, cursor.lastrowid),
+    )
+    db.commit()
+
+
+def test_recently_messaged_is_true_after_a_direct_message_this_week(
+    tmp_path,
+    monkeypatch,
+):
+    db = _chat_db(tmp_path, monkeypatch)
+    _add_message(db, 1, days_ago=2, from_me=True)
+
+    assert messages._user_messaged_recently(_ALEX) is True
+
+
+def test_recently_messaged_ignores_what_the_other_person_sent(tmp_path, monkeypatch):
+    db = _chat_db(tmp_path, monkeypatch)
+    _add_message(db, 1, days_ago=0.1, from_me=False)
+    _add_message(db, 1, days_ago=1, from_me=False)
+
+    assert messages._user_messaged_recently(_ALEX) is False
+
+
+def test_recently_messaged_ignores_messages_older_than_a_week(tmp_path, monkeypatch):
+    db = _chat_db(tmp_path, monkeypatch)
+    _add_message(db, 1, days_ago=8, from_me=True)
+
+    assert messages._user_messaged_recently(_ALEX) is False
+
+
+def test_recently_messaged_ignores_group_chats(tmp_path, monkeypatch):
+    db = _chat_db(tmp_path, monkeypatch)
+    _add_message(db, 2, days_ago=1, from_me=True)
+
+    assert messages._user_messaged_recently(_ALEX) is False
+
+
+def test_recently_messaged_is_false_for_a_number_never_seen(tmp_path, monkeypatch):
+    db = _chat_db(tmp_path, monkeypatch)
+    _add_message(db, 1, days_ago=1, from_me=True)
+
+    assert messages._user_messaged_recently("+15550001111") is False
+
+
+def test_recently_messaged_is_false_when_the_database_cannot_be_read():
+    # conftest points chat.db at a file that does not exist.
+    assert messages._user_messaged_recently(_ALEX) is False
 
 
 # ---------------------------------------------------------------------------

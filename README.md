@@ -447,12 +447,14 @@ Two rules decide whether a file is decoded at all:
   Full Disk Access, never parses these files. If the sandbox cannot start, the
   file is left undecoded unless `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` is
   set, which decodes without it.
-- **Whose.** Files are decoded only if you sent them or the sender is in your
-  Contacts. For anyone else, `tool_get_attachment` asks you to approve that one
+- **Whose.** Files are decoded without asking only if you sent them, or the
+  sender is saved in your Contacts *and* you have sent them a one-to-one
+  message in the past 7 days. For anyone else, including a contact you have not
+  written to lately, `tool_get_attachment` asks you to approve that one
   attachment through MCP elicitation; if you decline, or the client cannot ask,
-  the file is left unopened and the result says why. Adding the sender to
-  Contacts allows their files from then on. Small web images and text files are
-  not affected, since returning them runs no decoder.
+  the file is left unopened and the result says why. Messages you sent to a
+  group chat do not count. Small web images and text files are not affected,
+  since returning them runs no decoder.
 
 PDF text extraction and image OCR in `tool_search_attachment_contents` still
 run in process and so still require `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1`.
@@ -549,8 +551,9 @@ AppleScript into Messages.app. Model-facing payloads pass through
   size-limited. Filename, MIME, path, and document text are neutralized with
   the same boundary; image payloads are preserved. PDFs, Office files, and
   re-encoded images are decoded in a sandboxed child process, and only for
-  files you sent or received from a saved contact unless you approve the
-  attachment. Decoding inside the server process stays off by default
+  files you sent or received from a saved contact you messaged in the past
+  week, unless you approve the attachment. Decoding inside the server process
+  stays off by default
   (`MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING=1` opts in).
 - Sending is isolated in `tool_send_message` and `tool_schedule_message`,
   escapes AppleScript inputs, and uses a bounded execution timeout. Both

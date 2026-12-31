@@ -267,12 +267,12 @@ def test_pdf_from_unknown_sender_keeps_path_and_is_not_decoded(mock_query):
         ]
         with patch("mac_messages_mcp.decoder.decode") as decode:
             result = get_attachment(42)
-    # The row names no saved contact, so the file is left alone.
+    # The row names no sender the user knows, so the file is left alone.
     decode.assert_not_called()
     assert isinstance(result, str)
     assert "letter.pdf" in result
     assert "application/pdf" in result
-    assert "not in the user's Contacts" in result
+    assert "an unidentified sender" in result
     # Path returned for a caller with filesystem tools.
     assert str(attachment) in result
 

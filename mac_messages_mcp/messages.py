@@ -4965,7 +4965,7 @@ def _load_attachment_row(attachment_id: int) -> tuple[dict[str, Any] | None, str
         return None, f"Attachment {attachment_id} not found."
     shaped = _shape_attachment(rows[0])
     # Who sent it decides whether the file may be decoded; see
-    # _unknown_attachment_sender.
+    # _sender_needing_approval.
     shaped["is_from_me"] = bool(rows[0].get("is_from_me"))
     shaped["sender_handle"] = rows[0].get("sender_handle")
     return shaped, ""
@@ -5041,36 +5041,91 @@ def _attachment_kind(mime: str, path: str) -> tuple[str, str | None]:
     return "other", None
 
 
-def _unknown_attachment_sender(shaped: dict[str, Any]) -> str | None:
-    """Return the sender's handle when they are not someone the user knows.
+# A sender's files are decoded without asking only when the user wrote to
+# them, one to one, within this many days.
+_TRUSTED_SENDER_DAYS = 7
 
-    Anyone who has the user's number can send a file, so decoding is limited
-    to attachments the user sent and attachments from people saved in
-    Contacts. Returns None for those; otherwise a label for the sender, whose
-    files are decoded only after the user approves.
+
+def _user_messaged_recently(sender_handle: str) -> bool:
+    """Whether the user sent this person a one-to-one message in the last week.
+
+    Every address of the same contact counts, since a thread moves between a
+    phone number and an email, and between iMessage and SMS. Group chats do
+    not: writing to a group is not writing to each of its members. Any error
+    reads as "no", which leaves the file undecoded.
+    """
+    addresses, _ = _addresses_for_address(sender_handle)
+    chat_rowids = _direct_chat_rowids(_handle_rowids_for_addresses(addresses))
+    if not chat_rowids:
+        return False
+    since = datetime.now(timezone.utc) - timedelta(days=_TRUSTED_SENDER_DAYS)
+    placeholders = ", ".join("?" for _ in chat_rowids)
+    rows = query_messages_db(
+        f"""
+        SELECT 1 AS sent
+        FROM chat_message_join cmj
+        JOIN message m ON m.ROWID = cmj.message_id
+        WHERE cmj.chat_id IN ({placeholders})
+          AND m.is_from_me = 1
+          AND CAST(m.date AS INTEGER) >= ?
+        LIMIT 1
+        """,
+        (*chat_rowids, _to_apple_ns(since)),
+    )
+    return bool(rows) and rows[0].get("sent") == 1
+
+
+def _sender_needing_approval(shaped: dict[str, Any]) -> tuple[str, str] | None:
+    """Return ``(who, why)`` when this sender's files need the user's approval.
+
+    Anyone who has the user's number can send a file, and a decoder bug is how
+    such a file would attack the Mac. So a file is decoded without asking only
+    when the user sent it, or when its sender is both saved in Contacts and
+    someone the user has written to, one to one, in the last week. Returns None
+    for those. Otherwise ``who`` labels the sender and ``why`` is
+    ``unidentified``, ``not_in_contacts``, or ``not_recent``.
     """
     if shaped.get("is_from_me"):
         return None
     handle = shaped.get("sender_handle")
     if not handle:
-        return "an unidentified sender"
-    if _person_for_handle(str(handle))[1]:
-        return None
-    return str(handle)
+        return "an unidentified sender", "unidentified"
+    handle = str(handle)
+    name = _person_for_handle(handle)[1]
+    if not name:
+        return handle, "not_in_contacts"
+    if not _user_messaged_recently(handle):
+        return f"{name} ({handle})", "not_recent"
+    return None
+
+
+def _describe_unapproved_sender(sender: tuple[str, str], *, to_user: bool) -> str:
+    """Phrase who sent a file and why it was not opened without asking."""
+    who, why = sender
+    your, you = ("your", "you have") if to_user else ("the user's", "the user has")
+    if why == "not_in_contacts":
+        return f"{who}, who is not in {your} Contacts"
+    if why == "not_recent":
+        return f"{who}, whom {you} not messaged in the past {_TRUSTED_SENDER_DAYS} days"
+    return who
 
 
 def _decode_attachment(
     request: dict[str, Any],
     path: str,
-    unknown_sender: str | None,
+    unapproved_sender: tuple[str, str] | None,
 ) -> dict[str, Any]:
     """Decode an attachment out of process, sandboxed unless the user opted out.
 
-    ``unknown_sender`` names a sender whose files have not been approved for
-    decoding; the file is then left untouched.
+    ``unapproved_sender`` describes a sender whose file the user has not
+    approved for decoding; the file is then left untouched.
     """
-    if unknown_sender is not None:
-        return {"ok": False, "error": "unknown_sender", "detail": unknown_sender}
+    if unapproved_sender is not None:
+        return {
+            "ok": False,
+            "error": "unapproved_sender",
+            "detail": _describe_unapproved_sender(unapproved_sender, to_user=False),
+        }
     return decoder.decode(
         request,
         path,
@@ -5081,12 +5136,12 @@ def _decode_attachment(
 def _decode_failure(reply: dict[str, Any]) -> str:
     """Explain a failed decoder reply as a sentence fragment."""
     error = str(reply.get("error") or "unreadable")
-    if error == "unknown_sender":
+    if error == "unapproved_sender":
         return (
-            f"it is from {reply.get('detail')}, who is not in the user's "
-            "Contacts, and files from unknown senders are decoded only after "
-            "the user approves (they can approve when asked, or add the sender "
-            "to Contacts)"
+            f"it is from {reply.get('detail')}. Files are opened without asking "
+            "only when the sender is a saved contact the user has messaged in "
+            f"the past {_TRUSTED_SENDER_DAYS} days; otherwise the user has to "
+            "approve the attachment when asked"
         )
     if error == "unavailable":
         return (
@@ -5122,7 +5177,7 @@ def _inline_image(
     path: str,
     mime: str,
     max_bytes: int,
-    unknown_sender: str | None,
+    unapproved_sender: tuple[str, str] | None,
 ) -> Any:
     """Return an image inline, re-encoding it when it is large or not web-safe.
 
@@ -5145,7 +5200,7 @@ def _inline_image(
             "max_edge": _INLINE_IMAGE_MAX_EDGE,
         },
         path,
-        unknown_sender,
+        unapproved_sender,
     )
     image = _reply_image(reply) if reply.get("ok") else None
     if image is not None:
@@ -5240,7 +5295,7 @@ def _inline_pdf(
     as_images: bool,
     max_chars: int,
     max_bytes: int,
-    unknown_sender: str | None,
+    unapproved_sender: tuple[str, str] | None,
 ) -> Any:
     """Return a PDF's page text, with page images where the text is not enough.
 
@@ -5265,7 +5320,7 @@ def _inline_pdf(
             "max_edge": _PDF_PAGE_MAX_EDGE,
         },
         path,
-        unknown_sender,
+        unapproved_sender,
     )
     if not reply.get("ok"):
         return (
@@ -5409,7 +5464,7 @@ def _inline_office(
     office_format: str,
     offset: int,
     max_chars: int,
-    unknown_sender: str | None,
+    unapproved_sender: tuple[str, str] | None,
 ) -> Any:
     """Return the text of a Word, Excel, or PowerPoint attachment."""
     label = _OFFICE_LABELS[office_format]
@@ -5421,7 +5476,7 @@ def _inline_office(
             "max_chars": max_chars,
         },
         path,
-        unknown_sender,
+        unapproved_sender,
     )
     if not reply.get("ok"):
         return (
@@ -5490,7 +5545,7 @@ def get_attachment(
     as_images: bool = False,
     max_chars: int = _DEFAULT_MAX_TEXT_CHARS,
     offset: int = 0,
-    decode_unknown_sender: bool = False,
+    sender_approved: bool = False,
 ) -> Any:
     """Fetch a specific attachment by its ROWID and return its contents.
 
@@ -5510,9 +5565,10 @@ def get_attachment(
 
     PDFs, Office files, and re-encoded images are decoded in a separate
     sandboxed process (see ``decoder``), never in this one, and only when the
-    user sent the file or the sender is in Contacts. For anyone else the file
-    is left undecoded unless ``decode_unknown_sender`` is true, which the
-    caller sets once the user has approved that attachment.
+    user sent the file or the sender is a saved contact the user has messaged
+    in the past week. For anyone else the file is left undecoded unless
+    ``sender_approved`` is true, which the caller sets once the user has
+    approved that attachment.
 
     Returns:
         A ``str`` when only metadata or an error is available, otherwise a
@@ -5531,13 +5587,11 @@ def get_attachment(
     max_chars = max(1, min(int(max_chars), _MAX_TEXT_CHARS))
     offset = max(0, int(offset))
 
-    unknown_sender = (
-        None if decode_unknown_sender else _unknown_attachment_sender(shaped)
-    )
+    unapproved_sender = None if sender_approved else _sender_needing_approval(shaped)
 
     kind, office_format = _attachment_kind(mime, path)
     if kind == "image":
-        return _inline_image(metadata_text, path, mime, max_bytes, unknown_sender)
+        return _inline_image(metadata_text, path, mime, max_bytes, unapproved_sender)
     if kind == "pdf":
         return _inline_pdf(
             metadata_text,
@@ -5546,7 +5600,7 @@ def get_attachment(
             as_images,
             max_chars,
             max_bytes,
-            unknown_sender,
+            unapproved_sender,
         )
     if kind == "office" and office_format is not None:
         return _inline_office(
@@ -5555,7 +5609,7 @@ def get_attachment(
             office_format,
             offset,
             max_chars,
-            unknown_sender,
+            unapproved_sender,
         )
     if kind == "text":
         return _inline_text(metadata_text, path, offset, max_chars)
@@ -5570,8 +5624,9 @@ def attachment_decode_gate(
 
     Returns None when no approval is needed: the attachment is missing, its
     contents are returned without decoding (a small JPEG, a text file), or it
-    comes from the user or one of their contacts. Otherwise returns a short
-    question to put to the user, naming the sender and the file.
+    comes from the user or from a contact they have messaged in the past week.
+    Otherwise returns a short question to put to the user, naming the sender
+    and the file.
     """
     shaped, _ = _load_attachment_row(attachment_id)
     if shaped is None:
@@ -5579,7 +5634,7 @@ def attachment_decode_gate(
     path = shaped["path"]
     if not path or not Path(path).exists():
         return None
-    sender = _unknown_attachment_sender(shaped)
+    sender = _sender_needing_approval(shaped)
     if sender is None:
         return None
 
@@ -5592,10 +5647,13 @@ def attachment_decode_gate(
         return None
 
     filename = neutralize_untrusted_text(shaped["filename"] or "(no name)", 120)
+    who = neutralize_untrusted_text(
+        _describe_unapproved_sender(sender, to_user=True),
+        200,
+    )
     return (
-        "Open an attachment from an unknown sender?\n\n"
-        f"{neutralize_untrusted_text(sender, 80)} is not in your Contacts and "
-        f"sent \"{filename}\" ({neutralize_untrusted_text(mime or 'unknown', 80)}, "
-        f"{size / 1024:.0f} KB). Opening it decodes the file in a sandboxed "
-        "process on this Mac."
+        "Open this attachment?\n\n"
+        f"\"{filename}\" ({neutralize_untrusted_text(mime or 'unknown', 80)}, "
+        f"{size / 1024:.0f} KB) is from {who}. Opening it decodes the file in "
+        "a sandboxed process on this Mac."
     )

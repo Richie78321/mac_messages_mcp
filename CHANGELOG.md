@@ -19,9 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sandbox-exec` profile (no file access, no network, no starting other
   programs), which is what lets the above work without
   `MAC_MESSAGES_ALLOW_ATTACHMENT_PARSING`. New dependency: `pypdfium2`.
-- Files are decoded only when the user sent them or the sender is in Contacts.
-  For any other sender `tool_get_attachment` asks the human to approve that
-  attachment through MCP elicitation and otherwise leaves it unopened.
+- Files are decoded without asking only when the user sent them, or the sender
+  is in Contacts and the user has sent them a one-to-one message in the past 7
+  days. For any other sender `tool_get_attachment` asks the human to approve
+  that attachment through MCP elicitation and otherwise leaves it unopened.
 - Added an agent skill (`.claude/skills/mac-messages/SKILL.md`) that documents when and how to call each MCP tool, plus a README section on installing it for another project or agent.
 - Added `mac-messages-cli`, a terminal interface for the local Messages and Contacts databases: `recent`, `search`, `contact`, `contacts`, `chats`, `attachments`, `attachment`, `send`, and `check`. It reads and writes the same data as the MCP server under the same macOS permissions. `send` prompts for confirmation and refuses to send from a non-terminal stdin unless `--yes` is passed.
 - Attachment metadata can be read without loading inline image bytes (`_describe_attachment`), which the CLI uses to print an attachment's path and optionally copy the file.
